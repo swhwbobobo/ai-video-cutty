@@ -2,11 +2,21 @@
 
 > 看个素材而已，没必要先举行一次剪辑软件启动仪式。
 
-AI Video Cutty 是一个给 AI 视频创作者用的 macOS 本地素材工具。
+不用打开剪辑工程，在 Finder 选中素材，就能看参数、逐帧找画面、截帧，或把 A/B 区间另存为一段。媒体在本机处理，不需要账号。
 
-没有工程，没有素材库，也不准备接管你的工作流。Finder 里选中文件，打开、检查、裁切、压缩，处理完就关掉。
+[**下载 macOS 安装包（DMG）**](https://github.com/swhwbobobo/ai-video-cutty/releases/latest/download/AI-Video-Cutty-macOS.dmg) · [安装指引](#下载安装) · [English quick start](#english-quick-start)
 
-我自己最高频的使用顺序，大概就是下面这样。
+**当前下载版：Apple Silicon（M 系列芯片），macOS 13 或更高版本。** 普通预览不需要 FFmpeg；A/B 裁切导出需要。
+
+![从 Finder 选择素材、预览、设置 A/B 到导出新文件的四步流程示意](Docs/quick-start.svg)
+
+## 第一次上手
+
+1. 启动一次 App；回到 Finder，选中一段本地视频，在「服务」里选「显示 AI Video Cutty」。
+2. 检查分辨率、帧率和时间线。播放头到起点按 `I`，到终点按 `O`。
+3. 点「裁切导出…」，按提示准备 FFmpeg，选择「原始画幅」并另存为新文件。原视频不变。
+
+## 能做什么
 
 ### 0. 秒开预览，先看清素材
 
@@ -92,17 +102,11 @@ AI Video Cutty 不是达芬奇，也不是剪映，更不准备假装自己能�
 
 ## 下载安装
 
-如果你懒得在 Release 页面里翻，终端里复制这一行就行。
+1. 从 [GitHub Releases](https://github.com/swhwbobobo/ai-video-cutty/releases/latest) 下载 `AI-Video-Cutty-macOS.dmg`。不需要终端；需要校验时，对照发行页的 SHA-256。
+2. 双击 DMG，将 `AI Video Cutty.app` 拖进「应用程序」，再从「应用程序」打开。
+3. 当前下载版使用 ad-hoc 签名，未做 Apple 公证。如果 macOS 因无法验证开发者而拦截，在确认文件来自本仓库且可信后，按 [Apple 的说明](https://support.apple.com/zh-cn/102445) 打开「系统设置 → 隐私与安全性」，选择该 App 的「仍要打开」，再确认一次。不需要关闭系统保护；如果系统提示 App 会损害电脑，不要继续打开。
 
-```bash
-curl -fL https://github.com/swhwbobobo/ai-video-cutty/releases/latest/download/AI-Video-Cutty-macOS.dmg -o "$HOME/Downloads/AI-Video-Cutty-macOS.dmg" && open "$HOME/Downloads/AI-Video-Cutty-macOS.dmg"
-```
-
-然后把 `AI Video Cutty.app` 拖进「应用程序」。
-
-因为当前版本使用 ad-hoc 签名，还没有做 Apple 公证，第一次启动时需要按住 `Control` 点按应用，选择「打开」，再确认一次。
-
-普通预览不需要安装任何额外组件。只有精确 A/B 裁切、原码流音频导出和更完整的媒体参数会用到 FFmpeg 或 ffprobe。DMG 里带了可选安装器，你需要时再装，不会偷偷往系统里塞东西。
+普通预览不需要安装任何额外组件。精确 A/B 裁切和原码流音频导出需要 FFmpeg；ffprobe 用来补充媒体参数。需要时再运行 DMG 附带的可选安装器。
 
 ## 默认快捷键
 
@@ -140,7 +144,7 @@ Finder 服务只接受本地普通文件，并使用第一个符合条件的已�
 
 ## 系统要求
 
-- macOS 13 Ventura 或更高版本
+- GitHub Release 的 DMG 为 Apple Silicon（arm64），要求 macOS 13 Ventura 或更高版本
 - 从源码构建需要 Xcode Command Line Tools
 - 需要与 Swift 6 包清单兼容的 Swift 工具链
 - 普通预览不需要 FFmpeg
@@ -246,6 +250,16 @@ AI Video Cutty 现在还不是什么庞然大物。
 少等一个启动页。
 
 把时间留给真正要剪的东西。
+
+## English quick start
+
+**AI Video Cutty** is a local macOS media utility for video creators. Preview clips and inspect metadata from Finder, step through frames, grab a still, or export only the range you need without opening an editing project.
+
+1. [Download the DMG](https://github.com/swhwbobobo/ai-video-cutty/releases/latest/download/AI-Video-Cutty-macOS.dmg) (Apple Silicon, macOS 13+), drag the app into Applications, and launch it once.
+2. In Finder, select a local video and open AI Video Cutty from the Services menu. Use `I` and `O` to mark the range.
+3. Choose the trim export button and save a new file. FFmpeg is required for A/B export, but not for playback.
+
+The published app is ad-hoc signed and not notarized. See [Apple’s first-launch guidance](https://support.apple.com/en-us/102445) if macOS blocks it. Media stays on your Mac; FFmpeg installation is optional and user-initiated.
 
 ## License
 

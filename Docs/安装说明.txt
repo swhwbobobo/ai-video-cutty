@@ -1,8 +1,10 @@
 AI Video Cutty 安装说明
 
+当前下载版：Apple Silicon（M 系列芯片），macOS 13 或更高版本。
+
 1. 双击 `AI-Video-Cutty-macOS.dmg`。
 2. 将 `AI Video Cutty.app` 拖到 Applications（应用程序）图标。
-3. 在“应用程序”中找到 `AI Video Cutty.app`；首次启动时请按住 Control 点按它，选择“打开”，再在确认框中选择“打开”。该原型使用 ad-hoc 签名，尚未进行 Developer ID 签名或 Apple 公证。
+3. 从“应用程序”打开 AI Video Cutty。当前下载版使用 ad-hoc 签名，未做 Apple 公证。如 macOS 因无法验证开发者而拦截，确认下载来源可信后，按 Apple 指引前往“系统设置 → 隐私与安全性”，选中该 App 对应的“仍要打开”并确认。无需关闭系统保护。若系统提示 App 会损害电脑，不要继续打开。Apple 指引：https://support.apple.com/zh-cn/102445
 4. 重新打开应用后，即可从 Finder 的服务入口打开本地媒体文件。
 
 FFmpeg 为可选组件：
