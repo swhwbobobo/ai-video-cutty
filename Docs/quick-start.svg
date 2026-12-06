@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="190" viewBox="0 0 920 190" role="img" aria-labelledby="title desc">
+<title id="title">AI Video Cutty — Quick workflow</title>
+<desc id="desc">Choose a local clip in Finder, inspect the preview, mark an A/B range, and save a new file.</desc>
+<rect width="920" height="190" rx="18" fill="#101a24"/>
+<g font-family="system-ui,sans-serif">
+<text x="29" y="36" fill="#94e4d4" font-size="13" font-weight="700" letter-spacing="2">QUICK WORKFLOW</text>
+<g fill="#1f2e3e" stroke="#334a60"><rect x="29" y="53" width="205" height="105" rx="9"/><rect x="248" y="53" width="205" height="105" rx="9"/><rect x="467" y="53" width="205" height="105" rx="9"/><rect x="686" y="53" width="205" height="105" rx="9"/></g>
+<g fill="#9ee6d8" font-size="13" font-weight="700"><text x="44" y="78">01</text><text x="263" y="78">02</text><text x="482" y="78">03</text><text x="701" y="78">04</text></g>
+<g fill="#f7faff" font-size="19" font-weight="700"><text x="44" y="107">Select in Finder</text><text x="263" y="107">Preview</text><text x="482" y="107">Mark A / B</text><text x="701" y="107">Export</text></g>
+<g fill="#c7d5e3" font-size="13"><text x="44" y="134">Open a local clip</text><text x="263" y="134">Check the shot and metadata</text><text x="482" y="134">Press I and O on the timeline</text><text x="701" y="134">Save the range as a new file</text></g>
+</g></svg>
