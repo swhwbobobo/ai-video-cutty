@@ -76,52 +76,19 @@ struct MetadataProgression: Sendable {
     /// Publishes the basic AVFoundation result once, unless richer metadata is
     /// already visible.
     mutating func receiveNative(_ native: MediaMetadata) -> [MediaMetadataUpdate] {
-        guard stage == .provisional else { return [] }
-        let nativeMetadata = Self.compact(
-            native,
-            fallbackRow1: metadata.row1.first ?? "MEDIA",
-            fallbackRow2: "原生媒体信息"
-        )
-        stage = .native
-        metadata = nativeMetadata
-        return [MediaMetadataUpdate(stage: .native, metadata: nativeMetadata)]
+        advance(to: .native, with: native, fallback: "原生媒体信息")
     }
 
-    /// Accepts only a successful, substantive FFprobe response.  Failed,
-    /// timed-out, missing, and empty responses intentionally leave native data
-    /// untouched.
     mutating func receiveFFprobe(_ result: Result<MediaMetadata, MetadataError>) -> [MediaMetadataUpdate] {
-        guard case let .success(enriched) = result, Self.isSubstantive(enriched) else { return [] }
-        return receiveEnriched(enriched)
+        guard case let .success(value) = result, !value.row2.isEmpty || value.row1.count > 1 else { return [] }
+        return advance(to: .enriched, with: value, fallback: "扩展媒体信息")
     }
 
-    private mutating func receiveEnriched(_ enriched: MediaMetadata) -> [MediaMetadataUpdate] {
-        switch stage {
-        case .provisional:
-            let enrichedMetadata = Self.compact(
-                enriched,
-                fallbackRow1: metadata.row1.first ?? "MEDIA",
-                fallbackRow2: "扩展媒体信息"
-            )
-            stage = .enriched
-            metadata = enrichedMetadata
-            return [MediaMetadataUpdate(stage: .enriched, metadata: enrichedMetadata)]
-        case .native:
-            let enrichedMetadata = Self.compact(
-                enriched,
-                fallbackRow1: metadata.row1.first ?? "MEDIA",
-                fallbackRow2: "扩展媒体信息"
-            )
-            stage = .enriched
-            metadata = enrichedMetadata
-            return [MediaMetadataUpdate(stage: .enriched, metadata: enrichedMetadata)]
-        case .enriched:
-            return []
-        }
-    }
-
-    private static func isSubstantive(_ metadata: MediaMetadata) -> Bool {
-        !metadata.row2.isEmpty || metadata.row1.count > 1
+    private mutating func advance(to next: MediaMetadataStage, with value: MediaMetadata, fallback: String) -> [MediaMetadataUpdate] {
+        guard next > stage else { return [] }
+        metadata = Self.compact(value, fallbackRow1: metadata.row1.first ?? "MEDIA", fallbackRow2: fallback)
+        stage = next
+        return [MediaMetadataUpdate(stage: next, metadata: metadata)]
     }
 
     private static func compact(_ metadata: MediaMetadata, fallbackRow1: String, fallbackRow2: String) -> MediaMetadata {
@@ -137,87 +104,100 @@ enum MetadataFormatter {
         if let fallback, let depth = Int(fallback), depth > 0 { return "\(depth)-bit" }
         guard let pixelFormat else { return nil }
         let format = pixelFormat.lowercased()
-        for pattern in ["p(\\d{2})(?:le|be)?$", "(\\d{2})(?:le|be)$"] {
-            if let match = format.range(of: pattern, options: .regularExpression) {
-                let digits = String(format[match]).filter(\.isNumber)
-                if let depth = Int(digits), depth >= 8 { return "\(depth)-bit" }
-            }
+        switch format {
+        case "rgb48le", "rgb48be", "bgr48le", "bgr48be", "rgba64le", "rgba64be", "bgra64le", "bgra64be": return "16-bit"
+        case "rgb24", "bgr24", "rgba", "bgra", "argb", "abgr", "nv12", "nv21", "gray", "gbrp", "gbrap": return "8-bit"
+        default: break
         }
-        return (format.contains("yuv420p") || format.contains("yuv422p") || format.contains("yuv444p")) ? "8-bit" : nil
+        if let depth = format.firstMatch(of: #/(?:p|p[024]|gray|xyz)(9|10|12|14|16)(?:le|be)$/#)?.1 {
+            return "\(depth)-bit"
+        }
+        return format.range(of: #"^yuv[aj]?[0-9]{3}p$"#, options: .regularExpression) != nil ? "8-bit" : nil
     }
     static func chromaSubsampling(from pixelFormat: String?) -> String? {
-        guard let value = pixelFormat?.lowercased() else { return nil }
-        if value.contains("420") { return "4:2:0" }
-        if value.contains("422") { return "4:2:2" }
-        if value.contains("444") { return "4:4:4" }
-        if value.contains("411") { return "4:1:1" }
+        guard let pixelFormat = pixelFormat?.lowercased() else { return nil }
+        if ["nv12", "nv21"].contains(pixelFormat) || pixelFormat.hasPrefix("p0") { return "4:2:0" }
+        if pixelFormat.hasPrefix("p2") { return "4:2:2" }
+        if pixelFormat.hasPrefix("p4") { return "4:4:4" }
+        for (code, label) in [("420", "4:2:0"), ("422", "4:2:2"), ("444", "4:4:4"), ("411", "4:1:1")]
+            where pixelFormat.contains(code) { return label }
         return nil
     }
-    static func transfer(from value: String?) -> String? {
-        switch value?.lowercased() {
-        case "smpte2084", "pq": return "PQ"
-        case "arib-std-b67", "hlg": return "HLG"
-        case "bt709", "bt470bg", "smpte170m", "iec61966-2-1": return "SDR"
-        default: return nil
-        }
-    }
-    static func primaries(from value: String?) -> String? {
-        switch value?.lowercased() {
-        case "bt2020": return "Rec.2020"
-        case "bt709": return "Rec.709"
-        case "smpte432": return "P3-D65"
-        case "smpte170m": return "Rec.601"
-        default: return nil
-        }
-    }
-    static func range(from value: String?) -> String? {
-        switch value?.lowercased() { case "pc", "jpeg": return "Full"; case "tv", "mpeg": return "Limited"; default: return nil }
-    }
+
+    private static let transfers = [
+        "smpte2084": "PQ", "pq": "PQ", "arib-std-b67": "HLG", "hlg": "HLG",
+        "itu_r_2100_hlg": "HLG", "smpte_st_2084_pq": "PQ", "itu_r_709_2": "SDR",
+        "bt709": "SDR", "bt470bg": "SDR", "smpte170m": "SDR", "iec61966-2-1": "SDR"
+    ]
+    private static let colorPrimaries = ["bt2020": "Rec.2020", "itu_r_2020": "Rec.2020", "bt709": "Rec.709", "itu_r_709_2": "Rec.709", "p3_d65": "P3-D65", "smpte432": "P3-D65", "smpte170m": "Rec.601"]
+    private static let ranges = ["pc": "Full", "jpeg": "Full", "tv": "Limited", "mpeg": "Limited"]
+    private static let codecs = [
+        "h264": "H.264", "avc1": "H.264", "hevc": "H.265", "hvc1": "H.265", "hev1": "H.265",
+        "mp4a": "AAC", "prores": "ProRes", "apco": "ProRes 422 Proxy", "apcs": "ProRes 422 LT",
+        "apcn": "ProRes 422", "apch": "ProRes 422 HQ", "ap4h": "ProRes 4444", "ap4x": "ProRes 4444 XQ"
+    ]
+    static func transfer(from value: String?) -> String? { value.flatMap { transfers[$0.lowercased()] } }
+    static func primaries(from value: String?) -> String? { value.flatMap { colorPrimaries[$0.lowercased()] } }
+    static func range(from value: String?) -> String? { value.flatMap { ranges[$0.lowercased()] } }
     static func codec(_ value: String?) -> String? {
-        switch value?.lowercased() {
-        case "h264": return "H.264"
-        case "avc1": return "H.264"
-        case "hevc": return "H.265"
-        case "hvc1", "hev1": return "H.265"
-        case "mp4a": return "AAC"
-        case "prores": return "ProRes"
-        case let value?: return value.uppercased()
-        case nil: return nil
-        }
+        value.map { $0.lowercased() }.map { codecs[$0] ?? $0.uppercased() }
     }
     static func duration(_ seconds: Double?) -> String? {
-        guard let seconds, seconds.isFinite, seconds >= 0 else { return nil }
-        let total = Int(seconds.rounded())
+        guard let seconds, seconds >= 0, let total = Int(exactly: seconds.rounded()) else { return nil }
         if total < 3600 { return String(format: "%02d:%02d", total / 60, total % 60) }
-        return String(format: "%d:%02d:%02d", total / 3600, (total / 60) % 60, total % 60)
+        return String(format: "%lld:%02d:%02d", total / 3600, (total / 60) % 60, total % 60)
     }
-    static func fileSize(_ bytes: Int64?) -> String? { bytes.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } }
+    static func fileSize(_ bytes: Int64?) -> String? { bytes.flatMap { $0 < 0 ? nil : ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } }
     static func bitrate(_ bitsPerSecond: Int64?) -> String? {
         guard let bitsPerSecond, bitsPerSecond > 0 else { return nil }
         if bitsPerSecond < 500_000 { return String(format: "%.0f kb/s", Double(bitsPerSecond) / 1_000) }
         return String(format: "%.2f Mb/s", Double(bitsPerSecond) / 1_000_000)
     }
+    static func dimensions(_ width: Int64?, _ height: Int64?) -> String? {
+        guard let width, let height, width > 0, height > 0 else { return nil }
+        return "\(width)×\(height)"
+    }
+    static func sampleRate(_ hz: Double) -> String? {
+        hz.isFinite && hz > 0 ? String(format: "%.1f kHz", hz / 1_000) : nil
+    }
+    static func channels(_ count: Int64) -> String? {
+        guard count > 0 else { return nil }
+        return count == 1 ? "Mono" : count == 2 ? "Stereo" : "\(count) ch"
+    }
     static func preferredVideoBitrate(video: Int64?, format: Int64?) -> Int64? {
         [video, format].first { ($0 ?? 0) > 0 } ?? nil
     }
     static func fps(_ raw: String?) -> String? {
-        guard let raw, raw != "0/0" else { return nil }
-        let parts = raw.split(separator: "/")
-        let value = parts.count == 2 ? (Double(parts[0]) ?? 0) / max(Double(parts[1]) ?? 0, 1) : Double(raw) ?? 0
-        guard value > 0 else { return nil }
-        return String(format: value.rounded() == value ? "%.0f fps" : "%.3g fps", value)
+        guard let raw else { return nil }
+        let parts = raw.split(separator: "/", omittingEmptySubsequences: false)
+        guard (1...2).contains(parts.count), let numerator = Double(parts[0]), numerator > 0,
+              let denominator = Double(parts.count == 2 ? parts[1] : "1"), denominator.isFinite, denominator > 0 else { return nil }
+        return frameRate(numerator / denominator)
+    }
+
+    static func frameRate(_ value: Double) -> String? {
+        guard value.isFinite, value > 0 else { return nil }
+        return String(format: value.rounded() == value ? "%.0f fps" : "%.5g fps", value)
     }
 }
 
-enum ImagePreview {
-    static func load(url: URL) -> (image: NSImage, metadata: MediaMetadata)? {
+struct ImagePreview {
+    let raster: CGImage
+    let type: CFString?
+    let properties: [CFString: Any]?
+    let metadata: MediaMetadata
+
+    var image: NSImage { NSImage(cgImage: raster, size: NSSize(width: raster.width, height: raster.height)) }
+
+    static func load(url: URL) -> Self? {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
               CGImageSourceGetCount(source) > 0,
-              let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
-        let properties = (CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] ?? [:])
-            .reduce(into: [String: Any]()) { $0[$1.key as String] = $1.value }
-        let typeIdentifier = CGImageSourceGetType(source).map { $0 as String }
-        return (NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height)), ImageMetadata.parse(properties: properties, fileURL: url, typeIdentifier: typeIdentifier))
+              let raster = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
+        let type = CGImageSourceGetType(source)
+        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        let metadata = ImageMetadata.parse(properties: properties as? [String: Any] ?? [:],
+                                           fileURL: url, typeIdentifier: type as String?)
+        return Self(raster: raster, type: type, properties: properties, metadata: metadata)
     }
 
     static func canDecode(url: URL) -> Bool {
@@ -229,14 +209,12 @@ enum ImagePreview {
 enum ImageMetadata {
     static func parse(properties: [String: Any], fileURL: URL, typeIdentifier: String? = nil) -> MediaMetadata {
         func number(_ dictionary: [String: Any], _ key: String) -> Double? {
-            let value = dictionary[key]
-            if let number = value as? NSNumber { return number.doubleValue }
-            if let string = value as? String { return Double(string) }
-            if let array = value as? [Any], let first = array.first {
-                if let number = first as? NSNumber { return number.doubleValue }
-                if let string = first as? String { return Double(string) }
-            }
-            return nil
+            let raw = (dictionary[key] as? [Any])?.first ?? dictionary[key]
+            let value = (raw as? NSNumber)?.doubleValue ?? (raw as? String).flatMap { Double($0) }
+            return value.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+        }
+        func integer(_ dictionary: [String: Any], _ key: String) -> Int? {
+            number(dictionary, key).flatMap { Int(exactly: $0) }
         }
         func text(_ dictionary: [String: Any], _ key: String) -> String? {
             dictionary[key] as? String
@@ -246,20 +224,24 @@ enum ImageMetadata {
         }
         let tiff = dictionary("{TIFF}")
         let exif = dictionary("{Exif}")
-        let width = number(properties, "PixelWidth")
-        let height = number(properties, "PixelHeight")
+        let width = integer(properties, "PixelWidth")
+        let height = integer(properties, "PixelHeight")
         let format = typeIdentifier.flatMap { UTType($0)?.preferredFilenameExtension }?.uppercased() ?? (fileURL.pathExtension.isEmpty ? nil : fileURL.pathExtension.uppercased())
-        let dimensions = width.flatMap { width in height.map { "\(Int(width))×\(Int($0))" } }
-        let megapixels = width.flatMap { width in height.map { String(format: "%.1f MP", width * $0 / 1_000_000) } }
+        let dimensions = width.flatMap { width in height.map { "\(width)×\($0)" } }
+        let megapixels = width.flatMap { width in height.map { String(format: "%.1f MP", Double(width) * Double($0) / 1_000_000) } }
         let dpi = number(properties, "DPIWidth").map { String(format: "%.0f dpi", $0) }
-        let orientation = number(properties, "Orientation").map { "Orientation \(Int($0))" }
+        let orientation = integer(properties, "Orientation").flatMap { (1...8).contains($0) ? $0 : nil }.map { "Orientation \($0)" }
         let alpha = (properties["HasAlpha"] as? NSNumber)?.boolValue == true ? "Alpha" : nil
-        let row1 = [format, MetadataFormatter.fileSize((try? FileManager.default.attributesOfItem(atPath: fileURL.path)[.size] as? NSNumber)?.int64Value), dimensions, megapixels, number(properties, "Depth").map { "\(Int($0))-bit" }, text(properties, "ColorModel"), text(properties, "ProfileName"), alpha, orientation, dpi].compactMap { $0 }
+        let row1 = [format, MetadataFormatter.fileSize((try? FileManager.default.attributesOfItem(atPath: fileURL.path)[.size] as? NSNumber)?.int64Value), dimensions, megapixels, integer(properties, "Depth").map { "\($0)-bit" }, text(properties, "ColorModel"), text(properties, "ProfileName"), alpha, orientation, dpi].compactMap { $0 }
         let camera = [text(tiff, "Make"), text(tiff, "Model")].compactMap { $0 }.joined(separator: " ")
         let focalLength = number(exif, "FocalLength").map { String(format: "%.0f mm", $0) }
         let aperture = number(exif, "FNumber").map { String(format: "f/%.1f", $0) }
-        let exposure = number(exif, "ExposureTime").map { $0 > 0 && $0 < 1 ? "1/\(Int((1 / $0).rounded())) s" : String(format: "%.2f s", $0) }
-        let iso = number(exif, "ISOSpeedRatings").map { "ISO \(Int($0))" }
+        let exposure = number(exif, "ExposureTime").flatMap { seconds -> String? in
+            guard seconds > 0 else { return nil }
+            if seconds >= 1 { return String(format: "%.2f s", seconds) }
+            return Int(exactly: (1 / seconds).rounded()).map { "1/\($0) s" }
+        }
+        let iso = integer(exif, "ISOSpeedRatings").map { "ISO \($0)" }
         let row2 = [camera.isEmpty ? nil : camera, text(exif, "LensModel"), focalLength, aperture, exposure, iso, text(exif, "DateTimeOriginal")].compactMap { $0 }
         return MediaMetadata(row1: row1, row2: row2)
     }
@@ -295,8 +277,9 @@ enum FFprobe {
         }
     }
 
-    private static func inspectBlocking(url: URL) throws -> MediaMetadata {
-        guard let executable = executableURL() else { throw MetadataError.unavailable }
+    static func inspectBlocking(url: URL, executable: URL? = executableURL(),
+                                timeout: DispatchTimeInterval = .seconds(5)) throws -> MediaMetadata {
+        guard let executable else { throw MetadataError.unavailable }
         let outputURL = FileManager.default.temporaryDirectory.appendingPathComponent("media-preview-\(UUID().uuidString).json")
         FileManager.default.createFile(atPath: outputURL.path, contents: nil)
         defer { try? FileManager.default.removeItem(at: outputURL) }
@@ -304,37 +287,55 @@ enum FFprobe {
         defer { try? handle.close() }
         let process = Process()
         process.executableURL = executable
-        process.arguments = ["-v", "error", "-print_format", "json", "-show_format", "-show_streams", url.path]
+        process.arguments = ["-v", "error", "-print_format", "json", "-show_entries",
+            "format=size,duration,bit_rate:stream=codec_type,codec_name,codec_tag_string,profile,pix_fmt,bits_per_raw_sample,color_primaries,color_transfer,color_range,width,height,r_frame_rate,avg_frame_rate,bit_rate,sample_rate,channels:stream_disposition=attached_pic", url.path]
         process.standardOutput = handle; process.standardError = handle
         do { try process.run() } catch { throw MetadataError.unavailable }
-        let deadline = Date().addingTimeInterval(5)
-        var oversized = false
-        while process.isRunning && Date() < deadline {
+        let deadline = DispatchTime.now() + timeout
+        while process.isRunning {
             let size = (try? FileManager.default.attributesOfItem(atPath: outputURL.path)[.size] as? NSNumber)?.intValue ?? 0
-            if size > outputLimit { oversized = true; process.terminate(); break }
+            if size > outputLimit || DispatchTime.now() >= deadline {
+                // This read-only probe owns only a disposable JSON file. A
+                // stalled probe may ignore SIGTERM and block this worker forever.
+                kill(process.processIdentifier, SIGKILL)
+                process.waitUntilExit()
+                throw size > outputLimit ? MetadataError.oversized : MetadataError.timedOut
+            }
             Thread.sleep(forTimeInterval: 0.02)
         }
-        if process.isRunning { process.terminate(); process.waitUntilExit() }
-        if Date() >= deadline && !oversized { throw MetadataError.timedOut }
-        if oversized { throw MetadataError.oversized }
         let data = try Data(contentsOf: outputURL, options: .mappedIfSafe)
         guard data.count <= outputLimit else { throw MetadataError.oversized }
         guard process.terminationStatus == 0,
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw MetadataError.invalidOutput }
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let streams = object["streams"] as? [[String: Any]],
+              streams.contains(where: { ["audio", "video"].contains($0["codec_type"] as? String ?? "") }) else { throw MetadataError.invalidOutput }
         return parse(object, fileURL: url)
     }
 
     static func parse(_ object: [String: Any], fileURL: URL) -> MediaMetadata {
         let format = object["format"] as? [String: Any] ?? [:]
         let streams = object["streams"] as? [[String: Any]] ?? []
-        let video = streams.first { ($0["codec_type"] as? String) == "video" } ?? [:]
+        let video = streams.first {
+            ($0["codec_type"] as? String) == "video" && ($0["disposition"] as? [String: Any])?["attached_pic"] as? Int != 1
+        } ?? [:]
         let audio = streams.first { ($0["codec_type"] as? String) == "audio" } ?? [:]
         func string(_ dict: [String: Any], _ key: String) -> String? { dict[key] as? String }
-        func int(_ dict: [String: Any], _ key: String) -> Int64? { (dict[key] as? NSNumber)?.int64Value ?? Int64(string(dict, key) ?? "") }
-        let codec = [MetadataFormatter.codec(string(video, "codec_name")), string(video, "profile")].compactMap { $0 }.joined(separator: " ")
-        let channels: String? = int(audio, "channels").map { $0 == 1 ? "Mono" : $0 == 2 ? "Stereo" : "\($0) ch" }
-        let row1 = [fileURL.pathExtension.isEmpty ? nil : fileURL.pathExtension.uppercased(), MetadataFormatter.fileSize(int(format, "size")), MetadataFormatter.duration(Double(string(format, "duration") ?? "")), MetadataFormatter.bitrate(MetadataFormatter.preferredVideoBitrate(video: int(video, "bit_rate"), format: int(format, "bit_rate"))), MetadataFormatter.fps(string(video, "r_frame_rate")), { guard let width = int(video, "width"), let height = int(video, "height") else { return nil }; return "\(width)×\(height)" }()].compactMap { $0 }
-        let row2 = [codec.isEmpty ? nil : codec, MetadataFormatter.bitDepth(from: string(video, "pix_fmt"), fallback: string(video, "bits_per_raw_sample")), MetadataFormatter.chromaSubsampling(from: string(video, "pix_fmt")), MetadataFormatter.primaries(from: string(video, "color_primaries")), MetadataFormatter.transfer(from: string(video, "color_transfer")), MetadataFormatter.range(from: string(video, "color_range")), MetadataFormatter.codec(string(audio, "codec_name")), string(audio, "sample_rate").flatMap(Int.init).map { String(format: "%.1f kHz", Double($0) / 1_000) }, channels].compactMap { $0 }
+        func int(_ dict: [String: Any], _ key: String) -> Int64? {
+            if let number = dict[key] as? NSNumber {
+                return CFGetTypeID(number) == CFBooleanGetTypeID() ? nil : Int64(number.stringValue)
+            }
+            return string(dict, key).flatMap(Int64.init)
+        }
+        let codecName = string(video, "codec_name")
+        let codec: String
+        if codecName == "prores", let tag = MetadataFormatter.codec(string(video, "codec_tag_string")), tag.hasPrefix("ProRes ") {
+            codec = tag
+        } else {
+            codec = [MetadataFormatter.codec(codecName), string(video, "profile")].compactMap { $0 }.joined(separator: " ")
+        }
+        let channels: String? = int(audio, "channels").flatMap(MetadataFormatter.channels)
+        let row1 = [fileURL.pathExtension.isEmpty ? nil : fileURL.pathExtension.uppercased(), MetadataFormatter.fileSize(int(format, "size")), MetadataFormatter.duration(Double(string(format, "duration") ?? "")), MetadataFormatter.bitrate(MetadataFormatter.preferredVideoBitrate(video: int(video, "bit_rate"), format: int(format, "bit_rate"))), MetadataFormatter.fps(string(video, "avg_frame_rate")) ?? MetadataFormatter.fps(string(video, "r_frame_rate")), MetadataFormatter.dimensions(int(video, "width"), int(video, "height"))].compactMap { $0 }
+        let row2 = [codec.isEmpty ? nil : codec, MetadataFormatter.bitDepth(from: string(video, "pix_fmt"), fallback: string(video, "bits_per_raw_sample")), MetadataFormatter.chromaSubsampling(from: string(video, "pix_fmt")), MetadataFormatter.primaries(from: string(video, "color_primaries")), MetadataFormatter.transfer(from: string(video, "color_transfer")), MetadataFormatter.range(from: string(video, "color_range")), MetadataFormatter.codec(string(audio, "codec_name")), int(audio, "sample_rate").flatMap { MetadataFormatter.sampleRate(Double($0)) }, channels].compactMap { $0 }
         return MediaMetadata(row1: row1, row2: row2)
     }
 }
@@ -359,25 +360,22 @@ enum NativeMediaMetadata {
         let videoFormat = try? await video?.load(.formatDescriptions).first
         let audioFormat = try? await audio?.load(.formatDescriptions).first
 
-        let videoDescription = videoFormat
-        let audioDescription = audioFormat
-        let videoCodec = videoDescription.map { fourCC(CMFormatDescriptionGetMediaSubType($0)) }
-        let audioCodec = audioDescription.map { fourCC(CMFormatDescriptionGetMediaSubType($0)) }
-        let extensions = videoDescription.flatMap { CMFormatDescriptionGetExtensions($0) as? [CFString: Any] } ?? [:]
+        let videoCodec = videoFormat.map { fourCC(CMFormatDescriptionGetMediaSubType($0)) }
+        let audioCodec = audioFormat.map { fourCC(CMFormatDescriptionGetMediaSubType($0)) }
+        let extensions = videoFormat.flatMap { CMFormatDescriptionGetExtensions($0) as? [CFString: Any] } ?? [:]
         let colorPrimaries = extensions[kCMFormatDescriptionExtension_ColorPrimaries] as? String
         let transfer = extensions[kCMFormatDescriptionExtension_TransferFunction] as? String
         let ycbcr = extensions[kCMFormatDescriptionExtension_YCbCrMatrix] as? String
-        let audioDescriptionPointer = audioDescription.flatMap(CMAudioFormatDescriptionGetStreamBasicDescription)
+        let audioDescriptionPointer = audioFormat.flatMap(CMAudioFormatDescriptionGetStreamBasicDescription)
         let sampleRate = audioDescriptionPointer.map { $0.pointee.mSampleRate }
-        let channels = audioDescriptionPointer.map { Int($0.pointee.mChannelsPerFrame) }
-        let dimensions = size.flatMap { $0.width > 0 && $0.height > 0 ? "\(Int($0.width.rounded()))×\(Int($0.height.rounded()))" : nil }
-        let channelLabel = channels.map { $0 == 1 ? "Mono" : $0 == 2 ? "Stereo" : "\($0) ch" }
+        let channels = audioDescriptionPointer.flatMap { MetadataFormatter.channels(Int64($0.pointee.mChannelsPerFrame)) }
+        let dimensions = size.flatMap { MetadataFormatter.dimensions(Int64(exactly: $0.width.rounded()), Int64(exactly: $0.height.rounded())) }
         let row1 = [
             url.pathExtension.isEmpty ? "Media" : url.pathExtension.uppercased(),
             MetadataFormatter.fileSize(fileSize),
             MetadataFormatter.duration(duration),
-            MetadataFormatter.bitrate((videoBitrateValue ?? audioBitrateValue).map(Int64.init)),
-            fps.flatMap { $0 > 0 ? String(format: $0.rounded() == $0 ? "%.0f fps" : "%.3g fps", $0) : nil },
+            MetadataFormatter.bitrate((videoBitrateValue ?? audioBitrateValue).flatMap { Int64(exactly: $0.rounded(.towardZero)) }),
+            fps.flatMap { MetadataFormatter.frameRate(Double($0)) },
             dimensions
         ].compactMap { $0 }
         let row2: [String] = [
@@ -386,8 +384,8 @@ enum NativeMediaMetadata {
             MetadataFormatter.transfer(from: transfer),
             ycbcr.map { "YCbCr \($0)" },
             audioCodec.flatMap(MetadataFormatter.codec),
-            sampleRate.map { String(format: "%.1f kHz", $0 / 1_000) },
-            channelLabel
+            sampleRate.flatMap(MetadataFormatter.sampleRate),
+            channels
         ].compactMap { $0 }
         return MediaMetadata(row1: row1, row2: row2)
     }

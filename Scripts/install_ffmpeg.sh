@@ -14,6 +14,7 @@ readonly LEGACY_MANIFEST_NAME='finder-media-preview-ffmpeg-static-manifest.txt'
 source_mode='domestic'
 dry_run=0
 stage_dir=''
+typeset -a replacing=()
 
 log() { print -- "[AI Video Cutty] $*"; }
 warn() { print -u2 -- "[AI Video Cutty] 注意：$*"; }
@@ -32,11 +33,29 @@ EOF
 }
 
 cleanup() {
-  if [[ -n "$stage_dir" && -d "$stage_dir" ]]; then
+  [[ -n "$stage_dir" && -d "$stage_dir" ]] || return 0
+  local item
+  local restore_failed=0
+  for item in "${replacing[@]}"; do
+    # A successful rename consumes the staged source. An interrupted or failed
+    # move that left it in place did not replace the old destination.
+    [[ ! -e "$stage_dir/$item" ]] || continue
+    if [[ -e "$stage_dir/old-$item" || -L "$stage_dir/old-$item" ]]; then
+      mv -f -- "$stage_dir/old-$item" "$install_dir/$item" || restore_failed=1
+    else
+      rm -f -- "$install_dir/$item" || restore_failed=1
+    fi
+  done
+  if (( restore_failed )); then
+    warn "未能完全还原旧安装；已保留备份：$stage_dir"
+  else
     rm -rf -- "$stage_dir"
   fi
 }
-trap cleanup EXIT HUP INT TERM
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 while (( $# )); do
   case "$1" in
@@ -120,7 +139,13 @@ fetch_and_verify() {
   else
     base="$DOMESTIC_BASE"
     log "下载 ${asset}（默认国内源）…"
-    if ! download_archive "$base" "$asset" "$archive"; then
+    local curl_status=0
+    download_archive "$base" "$asset" "$archive" || curl_status=$?
+    if (( curl_status )); then
+      case "$curl_status" in
+        5|6|7|16|18|22|28|35|47|52|55|56|92|95|96|97) ;;
+        *) fail "国内源下载失败（curl $curl_status）；已停止，不回退。" ;;
+      esac
       # A fallback is allowed only for a transport/HTTP failure.  It is
       # intentionally outside verify_gzip_digest, so a digest mismatch stops.
       rm -f -- "$archive"
@@ -131,7 +156,7 @@ fetch_and_verify() {
   fi
 
   downloaded_url[$label]="${base}/${asset}"
-  downloaded_digest[$label]="$(verify_gzip_digest "$archive" "$expected" "$label")"
+  downloaded_digest[$label]="$(verify_gzip_digest "$archive" "$expected" "$label")" || exit 1
   log "${label} gzip SHA-256 已验证。"
 }
 
@@ -174,12 +199,24 @@ write_manifest() {
 
 replace_staged_files() {
   local item
+  # Serialise cooperating installers for the backup, rename, checks and any
+  # rollback. The permanent lock inode carries no data and unlocks on exit.
+  zmodload zsh/system || fail '无法加载本机安装锁。'
+  : >> "$install_dir/.ai-video-cutty-install.lock" || fail '无法创建安装锁。'
+  zsystem flock -t 0 -f install_lock_fd "$install_dir/.ai-video-cutty-install.lock" || fail '另一个安装器正在更新，请稍后重试。'
   for item in ffmpeg ffprobe "$MANIFEST_NAME" "$LEGACY_MANIFEST_NAME"; do
     [[ ! -d "$install_dir/$item" ]] || fail "目标路径是目录，拒绝替换：$install_dir/$item"
+    if [[ -e "$install_dir/$item" || -L "$install_dir/$item" ]]; then
+      cp -pPR -- "$install_dir/$item" "$stage_dir/old-$item" || fail "无法备份：$install_dir/$item"
+    fi
   done
   for item in ffmpeg ffprobe "$MANIFEST_NAME" "$LEGACY_MANIFEST_NAME"; do
-    mv -f -- "$stage_dir/$item" "$install_dir/$item" || fail "无法替换 $install_dir/$item。旧文件可能仍可用；请检查目录权限后重试。"
+    replacing+=("$item")
+    mv -f -- "$stage_dir/$item" "$install_dir/$item" || fail "无法替换 $install_dir/$item，正在还原旧安装。"
   done
+  "$install_dir/ffmpeg" -version >/dev/null 2>&1 || fail '安装后的 ffmpeg 未通过 -version 自检。'
+  "$install_dir/ffprobe" -version >/dev/null 2>&1 || fail '安装后的 ffprobe 未通过 -version 自检。'
+  replacing=()
 }
 
 if (( dry_run )); then
@@ -208,8 +245,6 @@ stage_executable ffprobe
 write_manifest
 replace_staged_files
 
-"$install_dir/ffmpeg" -version >/dev/null 2>&1 || fail '安装后的 ffmpeg 未通过 -version 自检。'
-"$install_dir/ffprobe" -version >/dev/null 2>&1 || fail '安装后的 ffprobe 未通过 -version 自检。'
 log "安装完成：$install_dir/ffmpeg 与 $install_dir/ffprobe"
 log "来源与 SHA-256 记录：$install_dir/$MANIFEST_NAME"
 log '请重新打开 AI Video Cutty；它会优先查找此用户级目录。'

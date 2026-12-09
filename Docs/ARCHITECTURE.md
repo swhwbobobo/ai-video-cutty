@@ -45,11 +45,21 @@ MediaRoute（UniformTypeIdentifiers + ImageIO 预检）
 | 路径 | 职责 |
 | --- | --- |
 | `Package.swift` | 声明 macOS 13 SwiftPM 可执行目标及其测试目标。 |
-| `Sources/MediaPreview/App.swift` | 应用生命周期、Finder 服务入口、媒体路由、面板与控制器组合、播放状态、快捷键存储、图像保存行为、FFmpeg 计划与进程，以及应用级导出编排。 |
+| `Sources/MediaPreview/App.swift` | 应用入口（`@main`）、`AppDelegate`、`PreviewPanel`、媒体路由、面板布局与核心纯值计算模型（A/B 标记、播放时间码、画布与码率预算等）。 |
+| `Sources/MediaPreview/PreviewController.swift` | 预览主控制器核心：视图布局、播放与倍速控制、元数据与缩略图加载、A/B 精确循环、快捷键响应及资源清理。 |
+| `Sources/MediaPreview/PreviewController+InlineCrop.swift` | 视频内联裁切工具栏、画幅/分辨率/补帧时长同步与导出请求组装。 |
+| `Sources/MediaPreview/PreviewController+Export.swift` | 视频与音频导出编排、保存面板、进度/取消状态与 FFmpeg 缺失引导。 |
+| `Sources/MediaPreview/PreviewController+ImageActions.swift` | 图像裁切保存、转 JPG、按体积压缩与视频当前帧原分辨率截图流程。 |
+| `Sources/MediaPreview/ExportExecution.swift` | FFmpeg 音视频导出参数生成、外部工具发现、子进程进度管道与两遍目标体积编码协调。 |
+| `Sources/MediaPreview/ImageExport.swift` | ImageIO 光栅变换/裁切/JPG 编码、二分压缩目标以及视频帧截图校验与原子落盘。 |
+| `Sources/MediaPreview/Shortcuts.swift` | Finder 服务粘贴板输入验证、文本焦点让渡、方向键路由、自定义快捷键持久化与设置窗口。 |
 | `Sources/MediaPreview/TimelineView.swift` | 自定义 AppKit 时间线、波形提取/显示、播放器与图像缩放界面、音量控制、A/B 标记绘制及相关视图计算。 |
 | `Sources/MediaPreview/CropEditor.swift` | 裁切预设、变换后画布几何、显示变换、交互裁切视图及裁切编辑页。 |
 | `Sources/MediaPreview/Metadata.swift` | 图像元数据解析、原生 AVFoundation 媒体元数据回退、可选 `ffprobe` 增强及展示格式化。 |
-| `Tests/MediaPreviewTests/` | 媒体路由、布局、导出计划、变换、元数据解析、键盘行为和保存安全决策的 XCTest 覆盖。 |
+| `Sources/MediaPreview/MediaExportDestination.swift` | 同卷私有临时编码目录管理与校验后原子发布。 |
+| `Sources/MediaPreview/SmartTrim.swift` / `NativePassthroughTrim.swift` | 无损优先视频裁切调度及原生 AVFoundation 辅助直拷贝/索引。 |
+| `Tests/MediaPreviewTests/` | 媒体路由、布局、裁切四角命中与拖拽、导出计划、变换、元数据解析、键盘行为和保存安全决策的 XCTest 覆盖。 |
+| `Scripts/install.sh` | 面向普通创作者的一键安装脚本：下载最新版 DMG、安装到应用程序目录、清理隔离标记并可选自动配置 FFmpeg。 |
 | `Scripts/build.sh` | 构建发布可执行程序，组装本地应用包，嵌入说明与安装器，并进行 ad-hoc 签名。 |
 | `Scripts/install_ffmpeg.sh` | 用户主动启动、在终端可见的外部 FFmpeg 安装流程；不使用 Homebrew 或 `sudo`。 |
 | `Scripts/package_dmg.sh` | 将已有应用包打包成不会覆盖既有文件的拖拽安装 DMG。 |
@@ -103,13 +113,14 @@ MediaRoute（UniformTypeIdentifiers + ImageIO 预检）
 
 `ABTrimExportPlan` 验证有序的 A/B 时间范围。`FFmpegTrimExportPlan` 将其转换为确定的 FFmpeg 参数数组：
 
-- 视频裁切导出使用 H.264（CRF 18）与 AAC 音频，并可包含当前旋转/镜像/裁切过滤器链。
+- `VideoSourcePreservationPolicy` 将无目标大小、无实际空间变换/变速/补帧的视频导出分流到随包 `smart_trim.py`：完整帧组直拷贝，必要的 H.264 边界使用 CRF 18；音频包复制并核对同步。`SmartTrimInvocation` 解析本地 Python 3 / ffprobe 并以参数数组启动，无网络和 shell。原码流校验失败时终止。
+- 填写目标大小时使用原有两遍压缩协调器；存在实际旋转/镜像/裁切等变换时使用 H.264（CRF 18）与 AAC 编码和现有过滤器链。
 - 精确音频裁切导出会根据所选输出类型编码为 AAC、MP3 或 WAV。
-- 原码流音频导出使用 `FFmpegAudioExportPlan`，并在目标容器支持源音频时采用码流复制。A/B 码流复制边界按音频包对齐。
+- 独立音频导出和音频 A/B 裁切共用 `FFmpegAudioExportPlan`。输出格式决定 PCM、MP3 或 AAC 编码参数，独立音频导出的 M4A 启用 faststart。
 
 `FFmpegLocator` 搜索用户管理目录、标准可执行文件位置和继承的 `PATH`，`FFmpegAvailability` 通过 `-version` 验证候选程序。顺序是 `~/Library/Application Support/AI Video Cutty/bin`、仅用于兼容旧安装的 `~/Library/Application Support/Finder Media Preview/bin`、标准系统位置及 `PATH`。`FFmpegTrimProcess` 通过 Foundation `Process` 和参数数组启动选定的可执行程序，读取 `-progress pipe:1`，限制保留的标准错误文本，并在主 actor 上异步报告完成状态；它不使用 shell 命令字符串。
 
-`NSSavePanel` 提供输出路径。启动 FFmpeg 前，控制器拒绝源路径和任何已存在的目标路径。FFmpeg 导出使用 `-n`，阻止 FFmpeg 覆盖既有文件。
+`NSSavePanel` 提供输出路径，系统确认替换后允许覆盖已有导出。`MediaExportDestination` 拒绝源路径及其链接别名，给所有视频/音频编码路径分配同目录的私有临时输出。FFmpeg 和智能裁切组件仍使用不覆盖模式写入临时路径；完成校验后才原子发布到用户目标。取消、失败或发布前发现目标已变化时保留旧文件；新文件名使用排他重命名。
 
 ### 图像保存
 
@@ -122,7 +133,7 @@ JPEG 转换与压缩绝不覆盖源文件。它们在本地渲染，原子性写
 
 ## 状态与生命周期
 
-每个运行进程只保留一个 `PreviewPanel` 和一个 `PreviewController`。若面板已存在，`presentPreview` 会重新定位并前置该面板，而不是再创建一个。关闭面板会移除键盘监听器、取消未完成工作、清理播放器观察器和图像生成请求、终止运行中的 FFmpeg 进程，并退出应用。
+每个打开的本地 URL 都保留独立的 `PreviewPanel` 和 `PreviewController`；重复的系统启动/打开回调会重新前置同一 URL 的既有面板。Finder 服务仍只从一次多选中取第一个普通文件。关闭面板只会清理该控制器的键盘、播放器、图像生成和 FFmpeg 资源；其余预览继续运行。最后一个预览关闭后会移除应用级键盘监听器，但 Finder 服务宿主保持运行，直到用户明确退出应用。
 
 跨启动持久化的状态刻意很少：只有自定义键盘绑定存储在用户默认设置中。应用不维护媒体目录、监控文件夹、同步队列、登录会话或后台服务。
 

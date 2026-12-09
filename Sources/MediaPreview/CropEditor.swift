@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 
 enum VideoCropOrientation: Int, CaseIterable, Equatable {
     case horizontal
@@ -160,7 +161,7 @@ struct VideoDisplayTransform: Equatable {
     var swapsDimensions: Bool { quarterTurnsClockwise % 2 != 0 }
 
     mutating func rotate(by quarterTurns: Int) {
-        quarterTurnsClockwise = Self.normalized(quarterTurnsClockwise + quarterTurns)
+        quarterTurnsClockwise = Self.normalized(quarterTurnsClockwise + quarterTurns % 4)
     }
 
     mutating func toggleMirror() { isMirrored.toggle() }
@@ -196,26 +197,16 @@ struct VideoDisplayTransform: Equatable {
     /// canvas. It is used by tests and documents exactly which raster the crop
     /// editor is addressing after a quarter-turn/mirror operation.
     func transformedRect(_ rect: CGRect, in sourceSize: CGSize) -> CGRect {
-        let rotated: CGRect
-        switch quarterTurnsClockwise {
-        case 0:
-            rotated = rect
-        case 1:
-            rotated = CGRect(x: sourceSize.height - rect.maxY, y: rect.minX, width: rect.height, height: rect.width)
-        case 2:
-            rotated = CGRect(x: sourceSize.width - rect.maxX, y: sourceSize.height - rect.maxY, width: rect.width, height: rect.height)
-        default:
-            rotated = CGRect(x: rect.minY, y: sourceSize.width - rect.maxX, width: rect.height, height: rect.width)
+        // Convert the top-left pixel coordinates to AppKit space and back.
+        func flipY(height: CGFloat) -> CGAffineTransform {
+            CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: height)
         }
-        guard isMirrored else { return rotated }
-        let output = outputSize(for: sourceSize)
-        return CGRect(x: output.width - rotated.maxX, y: rotated.minY, width: rotated.width, height: rotated.height)
+        let mapping = flipY(height: sourceSize.height)
+            .concatenating(appKitAffineTransform(for: sourceSize))
+            .concatenating(flipY(height: outputSize(for: sourceSize).height))
+        return rect.applying(mapping)
     }
 
-    /// AppKit uses a bottom-left coordinate system while image pixels/FFmpeg
-    /// crop coordinates use top-left. This transform is only for drawing the
-    /// crop editor's current-frame preview; `transformedRect` remains the
-    /// source-of-truth mapping for FFmpeg coordinates.
     func appKitAffineTransform(for sourceSize: CGSize) -> CGAffineTransform {
         let rotation: CGAffineTransform
         switch quarterTurnsClockwise {
@@ -259,11 +250,14 @@ struct VideoDisplayTransform: Equatable {
 
 enum CropResizeHandle: CaseIterable, Equatable {
     case topLeft, topRight, bottomLeft, bottomRight
+
+    var isLeft: Bool { self == .topLeft || self == .bottomLeft }
+    var isTop: Bool { self == .topLeft || self == .topRight }
 }
 
 struct CropEditorHandleGeometry: Equatable {
     let handle: CropResizeHandle
-    let center: NSPoint
+    var center: NSPoint { NSPoint(x: drawingRect.midX, y: drawingRect.midY) }
     let drawingRect: NSRect
     let hitRect: NSRect
 }
@@ -280,12 +274,7 @@ enum VideoCropEditorInteraction: Equatable {
     }
 
     func resultingPreset(from currentPreset: VideoCropPreset) -> VideoCropPreset {
-        switch self {
-        case .pan:
-            return currentPreset
-        case .resize:
-            return currentPreset
-        }
+        currentPreset
     }
 }
 
@@ -297,22 +286,14 @@ enum VideoCropMath {
     static let minimumDimension: CGFloat = 32
 
     static func sourceBounds(for sourceSize: CGSize) -> CGRect? {
-        guard sourceSize.width.isFinite, sourceSize.height.isFinite else { return nil }
-        let width = evenFloor(sourceSize.width)
-        let height = evenFloor(sourceSize.height)
-        guard width >= 2, height >= 2 else { return nil }
-        return CGRect(x: 0, y: 0, width: width, height: height)
+        VideoExportDimensions.even(width: sourceSize.width, height: sourceSize.height).map {
+            CGRect(origin: .zero, size: $0.size)
+        }
     }
 
     static func maximumCrop(in sourceSize: CGSize, aspectRatio: CGFloat, centeredAt focus: CGPoint? = nil) -> CGRect? {
         guard aspectRatio.isFinite, aspectRatio > 0, let bounds = sourceBounds(for: sourceSize) else { return nil }
-        let sourceRatio = bounds.width / bounds.height
-        let rawSize: CGSize
-        if sourceRatio > aspectRatio {
-            rawSize = CGSize(width: bounds.height * aspectRatio, height: bounds.height)
-        } else {
-            rawSize = CGSize(width: bounds.width, height: bounds.width / aspectRatio)
-        }
+        let rawSize = AVMakeRect(aspectRatio: CGSize(width: aspectRatio, height: 1), insideRect: bounds).size
 
         // The closer even integer is more faithful to a named aspect ratio
         // than unconditional flooring (for example 1080 / 2.39 -> 452).
@@ -340,90 +321,45 @@ enum VideoCropMath {
     }
 
     static func moved(_ sourceRect: CGRect, by delta: CGPoint, in sourceSize: CGSize) -> CGRect? {
-        guard let bounds = sourceBounds(for: sourceSize),
-              let rect = aligned(sourceRect, in: sourceSize) else { return nil }
-        let x = min(max(0, rect.minX + delta.x), bounds.width - rect.width)
-        let y = min(max(0, rect.minY + delta.y), bounds.height - rect.height)
-        return aligned(CGRect(x: x, y: y, width: rect.width, height: rect.height), in: sourceSize)
+        guard let rect = aligned(sourceRect, in: sourceSize) else { return nil }
+        return aligned(rect.offsetBy(dx: delta.x, dy: delta.y), in: sourceSize)
     }
 
-    static func resized(_ sourceRect: CGRect, handle: CropResizeHandle, by delta: CGPoint, in sourceSize: CGSize) -> CGRect? {
+    /// Both resize modes keep the diagonally opposite source pixel fixed.
+    static func resized(_ sourceRect: CGRect, handle: CropResizeHandle, by delta: CGPoint,
+                        aspectRatio: CGFloat? = nil, in sourceSize: CGSize) -> CGRect? {
         guard let bounds = sourceBounds(for: sourceSize),
-              let rect = aligned(sourceRect, in: sourceSize) else { return nil }
-        let minimumWidth = min(bounds.width, max(2, evenNearest(minimumDimension)))
-        let minimumHeight = min(bounds.height, max(2, evenNearest(minimumDimension)))
+              let rect = aligned(sourceRect, in: sourceSize), delta.x.isFinite, delta.y.isFinite else { return nil }
+        if let aspectRatio, !aspectRatio.isFinite || aspectRatio <= 0 { return nil }
+        guard delta != .zero else { return rect }
 
-        var minX = rect.minX
-        var maxX = rect.maxX
-        var minY = rect.minY
-        var maxY = rect.maxY
-        switch handle {
-        case .topLeft:
-            minX = min(max(0, minX + delta.x), maxX - minimumWidth)
-            minY = min(max(0, minY + delta.y), maxY - minimumHeight)
-        case .topRight:
-            maxX = max(min(bounds.width, maxX + delta.x), minX + minimumWidth)
-            minY = min(max(0, minY + delta.y), maxY - minimumHeight)
-        case .bottomLeft:
-            minX = min(max(0, minX + delta.x), maxX - minimumWidth)
-            maxY = max(min(bounds.height, maxY + delta.y), minY + minimumHeight)
-        case .bottomRight:
-            maxX = max(min(bounds.width, maxX + delta.x), minX + minimumWidth)
-            maxY = max(min(bounds.height, maxY + delta.y), minY + minimumHeight)
+        let anchor = CGPoint(x: handle.isLeft ? rect.maxX : rect.minX, y: handle.isTop ? rect.maxY : rect.minY)
+        let limit = CGSize(width: handle.isLeft ? anchor.x : bounds.maxX - anchor.x,
+                           height: handle.isTop ? anchor.y : bounds.maxY - anchor.y)
+        let desired = CGSize(width: rect.width + (handle.isLeft ? -delta.x : delta.x),
+                             height: rect.height + (handle.isTop ? -delta.y : delta.y))
+        let size: CGSize
+        if let aspectRatio {
+            let horizontal = desired.width / rect.width, vertical = desired.height / rect.height
+            let scale = abs(horizontal - 1) >= abs(vertical - 1) ? horizontal : vertical
+            guard let fixed = fixedSize(desiredHeight: rect.height * scale, aspectRatio: aspectRatio, maximumSize: limit) else { return nil }
+            size = fixed
+        } else {
+            // Round the moving edge down in source coordinates, then derive its distance from the anchor.
+            func extent(_ requested: CGFloat, limit: CGFloat, leading: Bool) -> CGFloat {
+                let even = leading ? -evenFloor(-requested) : evenFloor(requested)
+                return min(limit, max(minimumDimension, even))
+            }
+            size = CGSize(width: extent(desired.width, limit: limit.width, leading: handle.isLeft),
+                          height: extent(desired.height, limit: limit.height, leading: handle.isTop))
         }
-        return aligned(CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY), in: sourceSize)
+        return CGRect(x: handle.isLeft ? anchor.x - size.width : anchor.x,
+                      y: handle.isTop ? anchor.y - size.height : anchor.y, width: size.width, height: size.height)
     }
 
-    /// Resizes a fixed-ratio crop from one corner while leaving the diagonal
-    /// corner exactly where it was. The requested size is selected from the
-    /// dominant drag axis, then made even deterministically for yuv420p.
-    static func resizedFixed(_ sourceRect: CGRect, handle: CropResizeHandle, by delta: CGPoint, aspectRatio: CGFloat, in sourceSize: CGSize) -> CGRect? {
-        guard aspectRatio.isFinite, aspectRatio > 0,
-              let bounds = sourceBounds(for: sourceSize),
-              let rect = aligned(sourceRect, in: sourceSize) else { return nil }
-        guard delta.x != 0 || delta.y != 0 else { return rect }
-
-        let expansion: (width: CGFloat, height: CGFloat)
-        let anchor: CGPoint
-        let maximumSize: CGSize
-        switch handle {
-        case .topLeft:
-            expansion = (-delta.x, -delta.y)
-            anchor = CGPoint(x: rect.maxX, y: rect.maxY)
-            maximumSize = CGSize(width: anchor.x - bounds.minX, height: anchor.y - bounds.minY)
-        case .topRight:
-            expansion = (delta.x, -delta.y)
-            anchor = CGPoint(x: rect.minX, y: rect.maxY)
-            maximumSize = CGSize(width: bounds.maxX - anchor.x, height: anchor.y - bounds.minY)
-        case .bottomLeft:
-            expansion = (-delta.x, delta.y)
-            anchor = CGPoint(x: rect.maxX, y: rect.minY)
-            maximumSize = CGSize(width: anchor.x - bounds.minX, height: bounds.maxY - anchor.y)
-        case .bottomRight:
-            expansion = (delta.x, delta.y)
-            anchor = CGPoint(x: rect.minX, y: rect.minY)
-            maximumSize = CGSize(width: bounds.maxX - anchor.x, height: bounds.maxY - anchor.y)
-        }
-
-        let horizontalScale = (rect.width + expansion.width) / rect.width
-        let verticalScale = (rect.height + expansion.height) / rect.height
-        let scale = abs(horizontalScale - 1) >= abs(verticalScale - 1) ? horizontalScale : verticalScale
-        guard let size = fixedSize(
-            desiredHeight: rect.height * scale,
-            aspectRatio: aspectRatio,
-            maximumSize: maximumSize
-        ) else { return nil }
-
-        switch handle {
-        case .topLeft:
-            return CGRect(x: anchor.x - size.width, y: anchor.y - size.height, width: size.width, height: size.height)
-        case .topRight:
-            return CGRect(x: anchor.x, y: anchor.y - size.height, width: size.width, height: size.height)
-        case .bottomLeft:
-            return CGRect(x: anchor.x - size.width, y: anchor.y, width: size.width, height: size.height)
-        case .bottomRight:
-            return CGRect(x: anchor.x, y: anchor.y, width: size.width, height: size.height)
-        }
+    static func resizedFixed(_ sourceRect: CGRect, handle: CropResizeHandle, by delta: CGPoint,
+                             aspectRatio: CGFloat, in sourceSize: CGSize) -> CGRect? {
+        resized(sourceRect, handle: handle, by: delta, aspectRatio: aspectRatio, in: sourceSize)
     }
 
     static func displayRatio(for rect: CGRect) -> CGFloat? {
@@ -432,47 +368,99 @@ enum VideoCropMath {
     }
 
     private static func fixedSize(desiredHeight: CGFloat, aspectRatio: CGFloat, maximumSize: CGSize) -> CGSize? {
-        let maximumWidth = evenFloor(maximumSize.width)
-        var maximumHeight = evenFloor(min(maximumSize.height, maximumWidth / aspectRatio))
-        while maximumHeight >= 2 && fixedWidth(forHeight: maximumHeight, aspectRatio: aspectRatio) > maximumWidth {
-            maximumHeight -= 2
-        }
+        // The anchor and the opposite canvas edge are already even. Flooring the height
+        // limit keeps its rounded width inside the same even bound.
+        let maximumHeight = evenFloor(min(maximumSize.height, maximumSize.width / aspectRatio))
         guard maximumHeight >= 2 else { return nil }
-
-        let requestedMinimum = max(2, evenNearest(minimumDimension))
-        var minimumHeight = max(2, evenNearest(max(requestedMinimum, requestedMinimum / aspectRatio)))
-        while minimumHeight <= maximumHeight && fixedWidth(forHeight: minimumHeight, aspectRatio: aspectRatio) < requestedMinimum {
-            minimumHeight += 2
-        }
-        if minimumHeight > maximumHeight {
-            minimumHeight = 2
-        }
-
-        let requestedHeight = max(2, evenNearest(desiredHeight))
-        let height = min(maximumHeight, max(minimumHeight, requestedHeight))
-        let width = fixedWidth(forHeight: height, aspectRatio: aspectRatio)
-        guard width >= 2, width <= maximumWidth else { return nil }
+        let preferredMinimum = max(minimumDimension, evenNearest(minimumDimension / aspectRatio))
+        let minimum = preferredMinimum <= maximumHeight ? preferredMinimum : 2
+        let height = min(maximumHeight, max(minimum, evenNearest(desiredHeight)))
+        let width = max(2, evenNearest(height * aspectRatio))
+        guard width <= maximumSize.width else { return nil }
         return CGSize(width: width, height: height)
     }
 
-    private static func fixedWidth(forHeight height: CGFloat, aspectRatio: CGFloat) -> CGFloat {
-        max(2, evenNearest(height * aspectRatio))
-    }
-
     private static func evenFloor(_ value: CGFloat) -> CGFloat {
-        let integer = Int(value.rounded(.down))
-        return CGFloat(integer - integer % 2)
+        (value / 2).rounded(.down) * 2
     }
 
     private static func evenNearest(_ value: CGFloat) -> CGFloat {
-        let integer = Int((value / 2).rounded()) * 2
-        return CGFloat(integer)
+        (value / 2).rounded() * 2
     }
 }
 
 enum CropEditorResult: Equatable {
     case cancelled
     case selected(VideoCropSelection?)
+}
+
+/// Shared transient state for the sheet editor and the inline video editor.
+/// Keeping the selection/preset rules here makes both presentations operate on
+/// exactly the same source-pixel crop model and export selection semantics.
+@MainActor
+final class CropEditorSession {
+    let sourceSize: CGSize
+    private(set) var orientation: VideoCropOrientation
+    private(set) var selection: VideoCropSelection?
+
+    init(sourceSize: CGSize, initialSelection: VideoCropSelection?) {
+        self.sourceSize = sourceSize
+        let restoredSelection = initialSelection.flatMap { $0.restored(in: sourceSize) }
+        selection = restoredSelection ?? Self.originalSelection(in: sourceSize)
+        orientation = restoredSelection?.orientation ?? .horizontal
+    }
+
+    func selectPreset(_ preset: VideoCropPreset) {
+        switch preset {
+        case .original:
+            selection = Self.originalSelection(in: sourceSize)
+        case .free:
+            guard let rect = selection?.sourceRect ?? VideoCropMath.sourceBounds(for: sourceSize) else { return }
+            selection = VideoCropSelection(preset: .free, sourceRect: rect, canvasSize: sourceSize)
+        default:
+            guard let ratio = preset.aspectRatio(for: orientation),
+                  let rect = VideoCropMath.maximumCrop(in: sourceSize, aspectRatio: ratio) else { return }
+            selection = VideoCropSelection(preset: preset, orientation: orientation, sourceRect: rect, canvasSize: sourceSize)
+        }
+    }
+
+    func changeOrientation(to nextOrientation: VideoCropOrientation) {
+        guard nextOrientation != orientation else { return }
+        orientation = nextOrientation
+        if let previous = selection, previous.preset.usesOrientation {
+            selection = previous.reoriented(to: nextOrientation, in: sourceSize) ?? previous
+        }
+    }
+
+    func updateSelection(rect: CGRect, interaction: VideoCropEditorInteraction) {
+        let currentPreset = selection?.preset ?? .free
+        let nextPreset = interaction.resultingPreset(from: currentPreset)
+        let nextOrientation = nextPreset.usesOrientation ? (selection?.orientation ?? orientation) : nil
+        selection = VideoCropSelection(preset: nextPreset, orientation: nextOrientation, sourceRect: rect, canvasSize: sourceSize)
+    }
+
+    var exportSelection: VideoCropSelection? {
+        if let selection, selection.preset == .original,
+           selection.sourceRect == VideoCropMath.sourceBounds(for: sourceSize) { return nil }
+        return selection
+    }
+
+    var rasterDescription: String {
+        if let selection {
+            let ratio = VideoCropMath.displayRatio(for: selection.sourceRect) ?? 0
+            let ratioDescription = String(format: "%.3f:1", locale: Locale(identifier: "en_US_POSIX"), ratio)
+            return "\(selection.title)  ·  \(selection.rasterDescription)  ·  \(ratioDescription)"
+        }
+        if let bounds = VideoCropMath.sourceBounds(for: sourceSize) {
+            return "原始画幅（不裁切）  ·  \(Int(bounds.width))×\(Int(bounds.height))"
+        }
+        return "无法读取源画幅"
+    }
+
+    private static func originalSelection(in sourceSize: CGSize) -> VideoCropSelection? {
+        guard let bounds = VideoCropMath.sourceBounds(for: sourceSize) else { return nil }
+        return VideoCropSelection(preset: .original, sourceRect: bounds, canvasSize: sourceSize)
+    }
 }
 
 /// A small visual editor rather than a numeric crop form. Its drawing space is
@@ -482,10 +470,27 @@ final class CropEditorView: NSView {
     var previewImage: NSImage? { didSet { needsDisplay = true } }
     var selection: VideoCropSelection? { didSet { redrawAndInvalidateInteraction() } }
     var selectionChanged: ((CGRect, VideoCropEditorInteraction) -> Void)?
+    /// When mounted over a live AVPlayer surface, this view paints only the
+    /// crop affordance. The player remains the source of moving pixels.
+    var drawsPreviewImage = true { didSet { needsDisplay = true } }
+    /// A live player can provide its real aspect-fitted display rectangle;
+    /// the source/display mapping and handle math below remain unchanged.
+    var displayedRectOverride: CGRect? { didSet { redrawAndInvalidateInteraction() } }
+    /// In fit mode this is the actual output canvas. The live video is visible
+    /// through its centered content rect and the remaining regions are black.
+    var fitCanvasRectOverride: CGRect? { didSet { redrawAndInvalidateInteraction() } }
+    var canvasContentRectOverride: CGRect? { didSet { needsDisplay = true } }
+    /// Inline mode forwards an unmodified click in the crop interior to the
+    /// live player. A real drag remains exclusively a crop operation.
+    var unmodifiedPanClick: (() -> Void)?
 
-    private enum DragMode { case pan(CGRect), resize(CropResizeHandle, CGRect, CGFloat?) }
+    private enum DragMode {
+        case pan(CGRect)
+        case resize(handle: CropResizeHandle, original: CGRect, aspectRatio: CGFloat?, corner: NSPoint, grabOffset: CGPoint)
+    }
     private var dragMode: DragMode?
     private var dragStart = NSPoint.zero
+    private var didDrag = false
     private let handleSize: CGFloat = 12
     private let handleHitSize: CGFloat = 26
 
@@ -499,29 +504,36 @@ final class CropEditorView: NSView {
     required init?(coder: NSCoder) { nil }
 
     override func draw(_ dirtyRect: NSRect) {
-        NSColor(calibratedWhite: 0.08, alpha: 1).setFill()
-        bounds.fill()
         let previewRect = displayedImageRect
-        if let previewImage {
-            previewImage.draw(in: previewRect, from: .zero, operation: .sourceOver, fraction: 1)
-        } else {
-            NSColor(calibratedWhite: 0.16, alpha: 1).setFill()
-            previewRect.fill()
-            let placeholder = NSAttributedString(
-                string: "当前帧预览不可用；仍可设置导出画幅",
-                attributes: [.font: NSFont.systemFont(ofSize: 13), .foregroundColor: NSColor.secondaryLabelColor]
-            )
-            placeholder.draw(at: NSPoint(x: previewRect.midX - placeholder.size().width / 2, y: previewRect.midY - placeholder.size().height / 2))
+        if drawsPreviewImage {
+            NSColor(calibratedWhite: 0.08, alpha: 1).setFill()
+            bounds.fill()
+            if let previewImage {
+                previewImage.draw(in: previewRect, from: .zero, operation: .sourceOver, fraction: 1)
+            } else {
+                NSColor(calibratedWhite: 0.16, alpha: 1).setFill()
+                previewRect.fill()
+                let placeholder = NSAttributedString(
+                    string: "当前帧预览不可用；仍可设置导出画幅",
+                    attributes: [.font: NSFont.systemFont(ofSize: 13), .foregroundColor: NSColor.secondaryLabelColor]
+                )
+                placeholder.draw(at: NSPoint(x: previewRect.midX - placeholder.size().width / 2, y: previewRect.midY - placeholder.size().height / 2))
+            }
+        }
+
+        if let canvas = fitCanvasRectOverride {
+            let content = (canvasContentRectOverride ?? displayedImageRect).intersection(canvas)
+            fillOutside(content, in: bounds, color: .black)
+            NSColor.systemYellow.setStroke()
+            let canvasPath = NSBezierPath(rect: canvas.insetBy(dx: 1, dy: 1))
+            canvasPath.lineWidth = 2
+            canvasPath.stroke()
+            return
         }
 
         guard let cropRect = selection?.sourceRect else { return }
         let renderedCrop = displayRect(forSourceRect: cropRect)
-        let shade = NSColor.black.withAlphaComponent(0.54)
-        shade.setFill()
-        NSRect(x: previewRect.minX, y: previewRect.minY, width: previewRect.width, height: max(0, renderedCrop.minY - previewRect.minY)).fill()
-        NSRect(x: previewRect.minX, y: renderedCrop.maxY, width: previewRect.width, height: max(0, previewRect.maxY - renderedCrop.maxY)).fill()
-        NSRect(x: previewRect.minX, y: renderedCrop.minY, width: max(0, renderedCrop.minX - previewRect.minX), height: renderedCrop.height).fill()
-        NSRect(x: renderedCrop.maxX, y: renderedCrop.minY, width: max(0, previewRect.maxX - renderedCrop.maxX), height: renderedCrop.height).fill()
+        fillOutside(renderedCrop, in: previewRect, color: NSColor.black.withAlphaComponent(0.54))
 
         NSColor.systemYellow.setStroke()
         let path = NSBezierPath(rect: renderedCrop)
@@ -539,46 +551,87 @@ final class CropEditorView: NSView {
         }
     }
 
+    private func fillOutside(_ opening: CGRect, in rect: CGRect, color: NSColor) {
+        let mask = NSBezierPath(rect: rect)
+        let visible = opening.intersection(rect)
+        if !visible.isEmpty { mask.appendRect(visible) }
+        mask.windingRule = .evenOdd
+        color.setFill()
+        mask.fill()
+    }
+
     override func mouseDown(with event: NSEvent) {
-        guard let selection else { return }
-        let point = convert(event.locationInWindow, from: nil)
-        let cropRect = displayRect(forSourceRect: selection.sourceRect)
+        dragStart = convert(event.locationInWindow, from: nil)
+        dragMode = dragTarget(at: dragStart)
+        didDrag = false
+    }
+
+    private func dragTarget(at point: NSPoint) -> DragMode? {
+        guard let selection else { return nil }
+        // Expanded corner targets overlap the crop's interior and take precedence.
         if let handle = resizeHandle(at: point) {
-            dragMode = .resize(handle, selection.sourceRect, selection.aspectRatio)
-        } else if cropRect.contains(point) {
-            dragMode = .pan(selection.sourceRect)
-        } else {
-            dragMode = nil
+            let renderedCrop = displayRect(forSourceRect: selection.sourceRect)
+            let corner = cornerPoint(for: handle, in: renderedCrop)
+            let grabOffset = CGPoint(x: point.x - corner.x, y: point.y - corner.y)
+            return .resize(handle: handle, original: selection.sourceRect, aspectRatio: selection.aspectRatio, corner: corner, grabOffset: grabOffset)
         }
-        dragStart = point
+        return displayRect(forSourceRect: selection.sourceRect).contains(point) ? .pan(selection.sourceRect) : nil
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard let dragMode, sourceSize.width > 0, sourceSize.height > 0 else { return }
-        let point = convert(event.locationInWindow, from: nil)
-        let scale = displayedImageRect.width / sourceSize.width
-        guard scale.isFinite, scale > 0 else { return }
-        // AppKit's Y axis rises upward; FFmpeg source Y grows downward.
-        let sourceDelta = CGPoint(x: (point.x - dragStart.x) / scale, y: -(point.y - dragStart.y) / scale)
+        guard let dragMode, let sourceToView else { return }
+        let rawPoint = convert(event.locationInWindow, from: nil)
+        let viewDelta: CGSize
         let updated: CGRect?
         let interaction: VideoCropEditorInteraction
         switch dragMode {
         case .pan(let original):
-            updated = VideoCropMath.moved(original, by: sourceDelta, in: sourceSize)
+            // Mouse capture continues to deliver drag events after the pointer
+            // leaves this view. Clamp the mapped delta to the visible preview
+            // so letterbox/overflow coordinates do not create dead drag range.
+            let point = clampedDragPoint(rawPoint)
+            if hypot(point.x - dragStart.x, point.y - dragStart.y) > 1 { didDrag = true }
+            viewDelta = CGSize(width: point.x - dragStart.x, height: point.y - dragStart.y)
+            let offset = viewDelta.applying(sourceToView.inverted())
+            updated = VideoCropMath.moved(original, by: CGPoint(x: offset.width, y: offset.height), in: sourceSize)
             interaction = .pan
-        case .resize(let handle, let original, let aspectRatio):
-            if let aspectRatio {
-                updated = VideoCropMath.resizedFixed(original, handle: handle, by: sourceDelta, aspectRatio: aspectRatio, in: sourceSize)
-            } else {
-                updated = VideoCropMath.resized(original, handle: handle, by: sourceDelta, in: sourceSize)
-            }
+        case let .resize(handle, original, aspectRatio, corner, grabOffset):
+            // Clamp the moving corner (after removing handle grab offset) rather
+            // than the raw pointer, so clicking inside an inset 26pt hit box can
+            // still drag cleanly all the way to the opposite edge in one motion.
+            let targetCorner = clampedDragPoint(NSPoint(x: rawPoint.x - grabOffset.x, y: rawPoint.y - grabOffset.y))
+            if hypot(targetCorner.x - corner.x, targetCorner.y - corner.y) > 1 { didDrag = true }
+            viewDelta = CGSize(width: targetCorner.x - corner.x, height: targetCorner.y - corner.y)
+            let offset = viewDelta.applying(sourceToView.inverted())
+            updated = VideoCropMath.resized(original, handle: handle, by: CGPoint(x: offset.width, y: offset.height), aspectRatio: aspectRatio, in: sourceSize)
             interaction = .resize
         }
         guard let updated else { return }
         selectionChanged?(updated, interaction)
     }
 
-    override func mouseUp(with event: NSEvent) { dragMode = nil }
+    override func mouseUp(with event: NSEvent) {
+        let finished = dragMode
+        let wasClick = !didDrag
+        dragMode = nil
+        didDrag = false
+        if case .pan? = finished, !drawsPreviewImage, wasClick { unmodifiedPanClick?() }
+    }
+
+    /// In the inline presentation the unselected/dimmed part of the canvas
+    /// must still reach AVPlayer (tap-to-pause, zoom, drag). Handles and the
+    /// crop interior stay interactive for crop operations.
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isHidden else { return nil }
+        let local = localHitTestPoint(fromSuperview: point)
+        guard bounds.contains(local) else { return nil }
+        return drawsPreviewImage || dragTarget(at: local) != nil ? self : nil
+    }
+
+    override func layout() {
+        super.layout()
+        redrawAndInvalidateInteraction()
+    }
 
     override func resetCursorRects() {
         super.resetCursorRects()
@@ -596,23 +649,23 @@ final class CropEditorView: NSView {
     }
 
     private var displayedImageRect: CGRect {
+        if let displayedRectOverride { return displayedRectOverride }
         guard sourceSize.width > 0, sourceSize.height > 0 else { return bounds.insetBy(dx: 8, dy: 8) }
         let inset = bounds.insetBy(dx: 8, dy: 8)
-        let scale = min(inset.width / sourceSize.width, inset.height / sourceSize.height)
-        let size = CGSize(width: sourceSize.width * scale, height: sourceSize.height * scale)
-        return CGRect(x: inset.midX - size.width / 2, y: inset.midY - size.height / 2, width: size.width, height: size.height)
+        return AVMakeRect(aspectRatio: sourceSize, insideRect: inset)
+    }
+
+    /// Crop coordinates start at the top left; AppKit coordinates start at the bottom left.
+    /// The output canvas can round its horizontal and vertical scale independently.
+    private var sourceToView: CGAffineTransform? {
+        let frame = displayedImageRect
+        guard sourceSize.width > 0, sourceSize.height > 0, frame.width > 0, frame.height > 0 else { return nil }
+        return CGAffineTransform(a: frame.width / sourceSize.width, b: 0, c: 0,
+                                 d: -frame.height / sourceSize.height, tx: frame.minX, ty: frame.maxY)
     }
 
     private func displayRect(forSourceRect rect: CGRect) -> CGRect {
-        let previewRect = displayedImageRect
-        guard sourceSize.width > 0 else { return .zero }
-        let scale = previewRect.width / sourceSize.width
-        return CGRect(
-            x: previewRect.minX + rect.minX * scale,
-            y: previewRect.maxY - (rect.minY + rect.height) * scale,
-            width: rect.width * scale,
-            height: rect.height * scale
-        )
+        sourceToView.map { rect.applying($0) } ?? .zero
     }
 
     var cropHandleGeometries: [CropEditorHandleGeometry] {
@@ -621,31 +674,60 @@ final class CropEditorView: NSView {
     }
 
     func resizeHandle(at point: NSPoint) -> CropResizeHandle? {
-        cropHandleGeometries.first { $0.hitRect.contains(point) }?.handle
+        guard let selection else { return nil }
+        let renderedCrop = displayRect(forSourceRect: selection.sourceRect)
+        // A small free crop can make adjacent expanded hit regions overlap.
+        // Pick the corner nearest the true geometric vertex (not the clamped
+        // drawing center, which collapses all four corners near a canvas edge).
+        let candidates = handleGeometries(for: renderedCrop)
+            .filter { $0.hitRect.contains(point) }
+        return candidates.min {
+            squaredDistance(from: point, to: cornerPoint(for: $0.handle, in: renderedCrop)) <
+                squaredDistance(from: point, to: cornerPoint(for: $1.handle, in: renderedCrop))
+        }?.handle
     }
 
     private func handleGeometries(for rect: CGRect) -> [CropEditorHandleGeometry] {
         let previewRect = displayedImageRect
-        let centerInset = min(handleSize / 2, min(previewRect.width, previewRect.height) / 2)
-        let visibleCenterBounds = previewRect.insetBy(dx: centerInset, dy: centerInset)
-        let handles: [(CropResizeHandle, NSPoint)] = [
-            (.topLeft, NSPoint(x: rect.minX, y: rect.maxY)),
-            (.topRight, NSPoint(x: rect.maxX, y: rect.maxY)),
-            (.bottomLeft, NSPoint(x: rect.minX, y: rect.minY)),
-            (.bottomRight, NSPoint(x: rect.maxX, y: rect.minY))
-        ]
-        return handles.map { handle, rawCenter in
-            let center = NSPoint(
-                x: min(max(rawCenter.x, visibleCenterBounds.minX), visibleCenterBounds.maxX),
-                y: min(max(rawCenter.y, visibleCenterBounds.minY), visibleCenterBounds.maxY)
-            )
-            return CropEditorHandleGeometry(
-                handle: handle,
-                center: center,
-                drawingRect: NSRect(x: center.x - handleSize / 2, y: center.y - handleSize / 2, width: handleSize, height: handleSize),
-                hitRect: NSRect(x: center.x - handleHitSize / 2, y: center.y - handleHitSize / 2, width: handleHitSize, height: handleHitSize)
-            )
+        let visiblePreviewRect = previewRect.intersection(bounds)
+        guard !visiblePreviewRect.isEmpty else { return [] }
+        // Inset each center independently so both the drawn handle and its
+        // larger hit target remain reachable at the edge of a clipped preview.
+        func square(at corner: NSPoint, side: CGFloat) -> NSRect {
+            let inset = min(side, visiblePreviewRect.width, visiblePreviewRect.height) / 2
+            let center = clamped(corner, to: visiblePreviewRect.insetBy(dx: inset, dy: inset))
+            return NSRect(x: center.x - side / 2, y: center.y - side / 2, width: side, height: side)
         }
+        return CropResizeHandle.allCases.map { handle in
+            let corner = cornerPoint(for: handle, in: rect)
+            let drawing = square(at: corner, side: handleSize)
+            let hit = square(at: corner, side: handleHitSize).intersection(visiblePreviewRect)
+            return CropEditorHandleGeometry(handle: handle, drawingRect: drawing, hitRect: hit)
+        }
+    }
+
+    private func cornerPoint(for handle: CropResizeHandle, in rect: CGRect) -> NSPoint {
+        // AppKit's Y axis grows upward; source-pixel Y grows downward.
+        NSPoint(x: handle.isLeft ? rect.minX : rect.maxX, y: handle.isTop ? rect.maxY : rect.minY)
+    }
+
+    private func clampedDragPoint(_ point: NSPoint) -> NSPoint {
+        let visiblePreviewRect = displayedImageRect.intersection(bounds)
+        guard !visiblePreviewRect.isEmpty else { return point }
+        return clamped(point, to: visiblePreviewRect)
+    }
+
+    private func clamped(_ point: NSPoint, to rect: NSRect) -> NSPoint {
+        NSPoint(
+            x: min(max(point.x, rect.minX), rect.maxX),
+            y: min(max(point.y, rect.minY), rect.maxY)
+        )
+    }
+
+    private func squaredDistance(from point: NSPoint, to center: NSPoint) -> CGFloat {
+        let x = point.x - center.x
+        let y = point.y - center.y
+        return x * x + y * y
     }
 
     private func redrawAndInvalidateInteraction() {
@@ -654,29 +736,95 @@ final class CropEditorView: NSView {
     }
 }
 
+extension NSStackView {
+    func addCropActions(target: AnyObject, cancel: Selector, accept: Selector, idPrefix: String? = nil) {
+        let cancelButton = NSButton(title: "取消", target: target, action: cancel)
+        let acceptButton = NSButton(title: "继续导出…", target: target, action: accept)
+        if let idPrefix {
+            cancelButton.identifier = NSUserInterfaceItemIdentifier(idPrefix + "cancel")
+            acceptButton.identifier = NSUserInterfaceItemIdentifier(idPrefix + "continue")
+        }
+        acceptButton.keyEquivalent = "\r"
+        addArrangedSubview(cancelButton)
+        addArrangedSubview(acceptButton)
+    }
+
+    convenience init(axis: NSUserInterfaceLayoutOrientation, spacing: CGFloat,
+                     alignment: NSLayoutConstraint.Attribute? = nil, distribution: Distribution? = nil) {
+        self.init()
+        self.orientation = axis
+        self.alignment = alignment ?? (axis == .vertical ? .centerX : .centerY)
+        self.spacing = spacing
+        if let distribution { self.distribution = distribution }
+    }
+}
+
+extension NSSegmentedControl {
+    convenience init<Option: CaseIterable & RawRepresentable>(choices: Option.Type, selected: Option,
+                    title: KeyPath<Option, String>, width: (Option) -> CGFloat,
+                    target: AnyObject, action: Selector) where Option.RawValue == Int {
+        self.init(labels: Option.allCases.map { $0[keyPath: title] }, trackingMode: .selectOne,
+                  target: target, action: action)
+        segmentStyle = .texturedRounded
+        selectedSegment = selected.rawValue
+        for choice in Option.allCases { setWidth(width(choice), forSegment: choice.rawValue) }
+    }
+}
+
+/// The image sheet and inline video toolbar expose the same crop choices.
+@MainActor
+struct CropPresetControls {
+    private let segment: NSSegmentedControl
+    private let buttons: [NSButton]
+    static let sheetTagOffset = 10_000
+
+    init(in row: NSStackView, compact: Bool, target: AnyObject, orient: Selector, select: Selector) {
+        segment = NSSegmentedControl(choices: VideoCropOrientation.self, selected: .horizontal,
+                                     title: \.title, width: { _ in 42 }, target: target, action: orient)
+        if compact { segment.identifier = NSUserInterfaceItemIdentifier("inline-crop-orientation") }
+        row.addArrangedSubview(segment)
+        buttons = VideoCropPreset.allCases.map { preset in
+            let button = NSButton(title: preset.title(for: .horizontal), target: target, action: select)
+            button.tag = preset.rawValue + (compact ? 0 : Self.sheetTagOffset)
+            button.bezelStyle = .rounded
+            button.setButtonType(.toggle)
+            button.font = .systemFont(ofSize: compact ? 11 : 12, weight: .medium)
+            if compact {
+                button.controlSize = .small
+                button.identifier = NSUserInterfaceItemIdentifier("inline-crop-preset-\(preset.rawValue)")
+            }
+            row.addArrangedSubview(button)
+            return button
+        }
+    }
+
+    func update(orientation: VideoCropOrientation, active: VideoCropPreset, allowsFree: Bool = true) {
+        segment.selectedSegment = orientation.rawValue
+        for (button, preset) in zip(buttons, VideoCropPreset.allCases) {
+            button.title = preset.title(for: orientation)
+            button.state = preset == active ? .on : .off
+            button.isEnabled = allowsFree || preset != .free
+        }
+    }
+}
+
 /// Hosts CropEditorView in a document-modal sheet. It does not save anything;
 /// the caller continues into the existing NSSavePanel only after an explicit
 /// export confirmation.
 @MainActor
 final class CropEditorSheetController: NSViewController {
-    private static let presetTagOffset = 10_000
-    private let sourceSize: CGSize
+    private let session: CropEditorSession
     private let previewImage: NSImage?
     private let resultHandler: (CropEditorResult) -> Void
     private let editorView = CropEditorView()
     private let rasterLabel = NSTextField(labelWithString: "")
-    private var orientationControl: NSSegmentedControl?
-    private var currentOrientation: VideoCropOrientation = .horizontal
-    private var currentSelection: VideoCropSelection?
+    private var presetControls: CropPresetControls?
     private var sheet: NSWindow?
     private var didFinish = false
 
     init(sourceSize: CGSize, previewImage: NSImage?, initialSelection: VideoCropSelection?, resultHandler: @escaping (CropEditorResult) -> Void) {
-        self.sourceSize = sourceSize
+        session = CropEditorSession(sourceSize: sourceSize, initialSelection: initialSelection)
         self.previewImage = previewImage
-        let restoredSelection = initialSelection.flatMap { $0.restored(in: sourceSize) }
-        self.currentSelection = restoredSelection ?? Self.originalSelection(in: sourceSize)
-        self.currentOrientation = restoredSelection?.orientation ?? .horizontal
         self.resultHandler = resultHandler
         super.init(nibName: nil, bundle: nil)
     }
@@ -684,51 +832,27 @@ final class CropEditorSheetController: NSViewController {
     required init?(coder: NSCoder) { nil }
 
     override func loadView() {
-        let root = NSStackView()
-        root.orientation = .vertical
-        root.alignment = .centerX
-        root.spacing = 10
+        let root = NSStackView(axis: .vertical, spacing: 10)
         root.edgeInsets = NSEdgeInsets(top: 14, left: 16, bottom: 14, right: 16)
 
         let heading = NSTextField(labelWithString: "导出画幅")
         heading.font = .systemFont(ofSize: 15, weight: .semibold)
         root.addArrangedSubview(heading)
 
-        let presetRow = NSStackView()
-        presetRow.orientation = .horizontal
-        presetRow.spacing = 6
-        presetRow.alignment = .centerY
+        let presetRow = NSStackView(axis: .horizontal, spacing: 6)
 
-        let orientation = NSSegmentedControl(labels: VideoCropOrientation.allCases.map(\.title), trackingMode: .selectOne, target: self, action: #selector(changeOrientation(_:)))
-        orientation.selectedSegment = currentOrientation.rawValue
-        orientation.segmentStyle = .texturedRounded
-        orientation.setWidth(42, forSegment: VideoCropOrientation.horizontal.rawValue)
-        orientation.setWidth(42, forSegment: VideoCropOrientation.vertical.rawValue)
-        orientationControl = orientation
-        presetRow.addArrangedSubview(orientation)
-
-        for preset in VideoCropPreset.allCases {
-            let button = NSButton(title: preset.title(for: currentOrientation), target: self, action: #selector(selectPreset(_:)))
-            button.tag = Self.presetTagOffset + preset.rawValue
-            button.bezelStyle = .rounded
-            button.setButtonType(.toggle)
-            button.font = .systemFont(ofSize: 12, weight: .medium)
-            presetRow.addArrangedSubview(button)
-        }
+        presetControls = CropPresetControls(in: presetRow, compact: false, target: self,
+                                           orient: #selector(changeOrientation(_:)), select: #selector(selectPreset(_:)))
         root.addArrangedSubview(presetRow)
 
-        editorView.sourceSize = sourceSize
+        editorView.sourceSize = session.sourceSize
         editorView.previewImage = previewImage
-        editorView.selection = currentSelection
         editorView.widthAnchor.constraint(equalToConstant: 720).isActive = true
         editorView.heightAnchor.constraint(equalToConstant: 430).isActive = true
         editorView.selectionChanged = { [weak self] rect, interaction in
             guard let self else { return }
-            let oldSelection = self.currentSelection
-            let currentPreset = oldSelection?.preset ?? .free
-            let nextPreset = interaction.resultingPreset(from: currentPreset)
-            let nextOrientation = nextPreset.usesOrientation ? (oldSelection?.orientation ?? self.currentOrientation) : nil
-            self.setSelection(VideoCropSelection(preset: nextPreset, orientation: nextOrientation, sourceRect: rect, canvasSize: self.sourceSize))
+            self.session.updateSelection(rect: rect, interaction: interaction)
+            self.updateControls()
         }
         root.addArrangedSubview(editorView)
 
@@ -745,15 +869,8 @@ final class CropEditorSheetController: NSViewController {
         description.widthAnchor.constraint(equalToConstant: 720).isActive = true
         root.addArrangedSubview(description)
 
-        let actions = NSStackView()
-        actions.orientation = .horizontal
-        actions.alignment = .centerY
-        actions.spacing = 8
-        let cancel = NSButton(title: "取消", target: self, action: #selector(cancel(_:)))
-        let export = NSButton(title: "继续导出…", target: self, action: #selector(accept(_:)))
-        export.keyEquivalent = "\r"
-        actions.addArrangedSubview(cancel)
-        actions.addArrangedSubview(export)
+        let actions = NSStackView(axis: .horizontal, spacing: 8)
+        actions.addCropActions(target: self, cancel: #selector(cancel(_:)), accept: #selector(accept(_:)))
         root.addArrangedSubview(actions)
 
         view = root
@@ -776,78 +893,25 @@ final class CropEditorSheetController: NSViewController {
     }
 
     @objc private func selectPreset(_ sender: NSButton) {
-        guard let preset = VideoCropPreset(rawValue: sender.tag - Self.presetTagOffset) else { return }
-        switch preset {
-        case .original:
-            setSelection(Self.originalSelection(in: sourceSize))
-        case .free:
-            let rect = currentSelection?.sourceRect ?? VideoCropMath.sourceBounds(for: sourceSize)
-            guard let rect else { return }
-            setSelection(VideoCropSelection(preset: .free, sourceRect: rect, canvasSize: sourceSize))
-        default:
-            guard let ratio = preset.aspectRatio(for: currentOrientation), let rect = VideoCropMath.maximumCrop(in: sourceSize, aspectRatio: ratio) else { return }
-            setSelection(VideoCropSelection(preset: preset, orientation: currentOrientation, sourceRect: rect, canvasSize: sourceSize))
-        }
-    }
-
-    @objc private func changeOrientation(_ sender: NSSegmentedControl) {
-        guard let nextOrientation = VideoCropOrientation(rawValue: sender.selectedSegment), nextOrientation != currentOrientation else { return }
-        currentOrientation = nextOrientation
-        if let selection = currentSelection, selection.preset.usesOrientation,
-           let reoriented = selection.reoriented(to: nextOrientation, in: sourceSize) {
-            setSelection(reoriented)
-        } else {
-            updateControls()
-        }
-    }
-
-    @objc private func accept(_ sender: Any?) { finish(.selected(exportSelection)) }
-    @objc private func cancel(_ sender: Any?) { finish(.cancelled) }
-
-    private func setSelection(_ selection: VideoCropSelection?) {
-        currentSelection = selection
-        editorView.selection = selection
+        guard let preset = VideoCropPreset(rawValue: sender.tag - CropPresetControls.sheetTagOffset) else { return }
+        session.selectPreset(preset)
         updateControls()
     }
 
+    @objc private func changeOrientation(_ sender: NSSegmentedControl) {
+        guard let orientation = VideoCropOrientation(rawValue: sender.selectedSegment) else { return }
+        session.changeOrientation(to: orientation)
+        updateControls()
+    }
+
+    @objc private func accept(_ sender: Any?) { finish(.selected(session.exportSelection)) }
+    @objc private func cancel(_ sender: Any?) { finish(.cancelled) }
+
     private func updateControls() {
-        let activePreset = currentSelection?.preset ?? .original
-        orientationControl?.selectedSegment = currentOrientation.rawValue
-        for button in descendantButtons(in: view) where VideoCropPreset(rawValue: button.tag - Self.presetTagOffset) != nil {
-            guard let preset = VideoCropPreset(rawValue: button.tag - Self.presetTagOffset) else { continue }
-            button.title = preset.title(for: currentOrientation)
-            button.state = button.tag == Self.presetTagOffset + activePreset.rawValue ? .on : .off
-        }
-        if let selection = currentSelection {
-            let ratio = VideoCropMath.displayRatio(for: selection.sourceRect) ?? 0
-            rasterLabel.stringValue = "\(selection.title)  ·  \(selection.rasterDescription)  ·  \(String(format: "%.3f:1", locale: Locale(identifier: "en_US_POSIX"), ratio))"
-        } else if let bounds = VideoCropMath.sourceBounds(for: sourceSize) {
-            rasterLabel.stringValue = "原始画幅（不裁切）  ·  \(Int(bounds.width))×\(Int(bounds.height))"
-        } else {
-            rasterLabel.stringValue = "无法读取源画幅"
-        }
-    }
-
-    private func descendantButtons(in view: NSView) -> [NSButton] {
-        var buttons: [NSButton] = []
-        if let button = view as? NSButton { buttons.append(button) }
-        for subview in view.subviews { buttons += descendantButtons(in: subview) }
-        return buttons
-    }
-
-    private static func originalSelection(in sourceSize: CGSize) -> VideoCropSelection? {
-        guard let bounds = VideoCropMath.sourceBounds(for: sourceSize) else { return nil }
-        return VideoCropSelection(preset: .original, sourceRect: bounds, canvasSize: sourceSize)
-    }
-
-    private var exportSelection: VideoCropSelection? {
-        guard let selection = currentSelection else { return nil }
-        guard selection.preset == .original,
-              let bounds = VideoCropMath.sourceBounds(for: sourceSize),
-              selection.sourceRect == bounds else {
-            return selection
-        }
-        return nil
+        let activePreset = session.selection?.preset ?? .original
+        editorView.selection = session.selection
+        presetControls?.update(orientation: session.orientation, active: activePreset)
+        rasterLabel.stringValue = session.rasterDescription
     }
 
     private func finish(_ result: CropEditorResult) {

@@ -1,17 +1,12 @@
-AI Video Cutty 安装说明
+AI Video Cutty 安装说明（3 步上手）
 
-当前下载版：Apple Silicon（M 系列芯片），macOS 13 或更高版本。
+1. 把本窗口里的「AI Video Cutty.app」拖到旁边的「Applications（应用程序）」图标里。
+2. 在「应用程序」中打开 AI Video Cutty：
+   - 如果 macOS 弹出“无法验证开发者”或拦截提示，这是免费开源软件的常见提示。
+   - 请打开「系统设置 → 隐私与安全性」，拉到最下方找到 AI Video Cutty，点击「仍要打开」即可（只需操作这一次，之后直接秒开）。
+   - 如果想一步跳过系统弹窗并自动装好所有组件，也可以直接打开「终端」粘贴 README 里的一键安装命令。
+3. 以后在访达（Finder）里选中任意视频、音频或图片，按 ⌘S 或从「访达 → 服务 → 显示 AI Video Cutty」即可秒开预览。
 
-1. 双击 `AI-Video-Cutty-macOS.dmg`。
-2. 将 `AI Video Cutty.app` 拖到 Applications（应用程序）图标。
-3. 从“应用程序”打开 AI Video Cutty。当前下载版使用 ad-hoc 签名，未做 Apple 公证。如 macOS 因无法验证开发者而拦截，确认下载来源可信后，按 Apple 指引前往“系统设置 → 隐私与安全性”，选中该 App 对应的“仍要打开”并确认。无需关闭系统保护。若系统提示 App 会损害电脑，不要继续打开。Apple 指引：https://support.apple.com/zh-cn/102445
-4. 重新打开应用后，即可从 Finder 的服务入口打开本地媒体文件。
-
-FFmpeg 为可选组件：
-
-- 普通视频、音频和图像预览不需要 FFmpeg。
-- 视频/音频 A/B 裁切导出与原码流音频导出需要 FFmpeg；`ffprobe` 可提供更丰富的媒体元数据。
-- 如需这些功能，可主动双击 DMG 中的“安装 FFmpeg（无需 Homebrew）.command”。脚本仅在您主动运行后下载 `ffmpeg-static b6.1.1` 到 `~/Library/Application Support/AI Video Cutty/bin`；不需要管理员权限，不使用 Homebrew 或 `sudo`，也不会在应用中预置 FFmpeg 或 `ffprobe` 二进制文件。
-- 安装完成后请完全退出并重新打开 AI Video Cutty。
-
-脚本默认通过 npmmirror 下载，并固定校验两个 gzip 文件的 SHA-256；只有连接或 HTTP 请求失败时才使用固定的 GitHub 上游发布地址。第三方运行时采用 GPL-3.0-or-later 许可证，完整来源、许可证链接与校验值见 THIRD_PARTY_NOTICES.md。
+关于视频裁切导出与音频提取（FFmpeg）：
+- 看视频、看图、截图、图片裁切压缩：开箱即用，不需要装 FFmpeg。
+- 需要视频 A/B 裁切导出或提取音频时：双击本安装包里的「安装 FFmpeg（无需 Homebrew）.command」，等几秒装完后重新打开应用即可（自动走国内高速源，不需要 Homebrew，不需要密码）。

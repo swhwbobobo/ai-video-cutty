@@ -21,12 +21,28 @@ command -v sips >/dev/null 2>&1 || fail 'sips is required to build the app icon.
 command -v iconutil >/dev/null 2>&1 || fail 'iconutil is required to build the app icon.'
 
 cd "$task_root"
-swift build -c release
+build_arch="${BUILD_ARCH:-universal}"
+built_binary=''
+if [[ "$build_arch" == 'universal' ]]; then
+  if swift build -c release --arch arm64 --arch x86_64; then
+    bin_dir="$(swift build -c release --arch arm64 --arch x86_64 --show-bin-path)"
+    built_binary="$bin_dir/MediaPreview"
+  else
+    print -u2 -- 'Warning: universal (arm64 + x86_64) build failed; falling back to host architecture.'
+  fi
+fi
+if [[ -z "$built_binary" ]]; then
+  swift build -c release
+  bin_dir="$(swift build -c release --show-bin-path)"
+  built_binary="$bin_dir/MediaPreview"
+fi
+[[ -x "$built_binary" ]] || fail "built executable not found: $built_binary"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp .build/release/MediaPreview "$app/Contents/MacOS/MediaPreview"
+cp "$built_binary" "$app/Contents/MacOS/MediaPreview"
 cp Resources/Info.plist "$app/Contents/Info.plist"
 install -m 644 Docs/使用说明.md "$app/Contents/Resources/使用说明.md"
+install -m 644 Resources/smart_trim.py "$app/Contents/Resources/smart_trim.py"
 install -m 755 Scripts/install_ffmpeg.sh "$app/Contents/Resources/install_ffmpeg.sh"
 # The .command copy opens in Terminal when double-clicked in Finder.  Keep the
 # .sh copy too, so the exact script is available for audit or terminal use.
