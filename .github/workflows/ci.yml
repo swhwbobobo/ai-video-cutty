@@ -22,7 +22,8 @@ jobs:
         run: swift --version
       - name: 准备媒体测试工具
         run: |
-          if ! command -v ffmpeg || ! command -v ffprobe; then brew install ffmpeg; fi
+          zsh Scripts/install_ffmpeg.sh --upstream
+          echo "$HOME/Library/Application Support/AI Video Cutty/bin" >> "$GITHUB_PATH"
       - name: 编译原生裁切组件
         run: swift build -c release
       - name: 运行测试

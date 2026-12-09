@@ -2369,6 +2369,7 @@ final class MediaPreviewTests: XCTestCase {
         let bottomSpacerFrame = bottomSpacer.convert(bottomSpacer.bounds, to: controller.view)
         let cancelCropFrame = cancelCrop.convert(cancelCrop.bounds, to: controller.view)
         let continueCropFrame = continueCrop.convert(continueCrop.bounds, to: controller.view)
+        let continueCropAlignmentFrame = continueCrop.convert(continueCrop.alignmentRect(forFrame: continueCrop.bounds), to: controller.view)
 
         XCTAssertTrue(controller.isInlineCropMode)
         XCTAssertFalse(surface.viewportGesturesEnabled)
@@ -2384,7 +2385,7 @@ final class MediaPreviewTests: XCTestCase {
         XCTAssertLessThan(freePresetFrame.width, 120, "Every crop preset must remain compact")
         XCTAssertGreaterThan(bottomSpacerFrame.width, continueCropFrame.width, "The bottom spacer, not 继续导出, must absorb remaining width")
         XCTAssertGreaterThan(cancelCropFrame.minX, bottomFrame.midX)
-        XCTAssertEqual(continueCropFrame.maxX, bottomFrame.maxX, accuracy: 0.5)
+        XCTAssertEqual(continueCropAlignmentFrame.maxX, bottomFrame.maxX, accuracy: 0.5)
         XCTAssertLessThan(freePresetFrame.maxX, topFrame.maxX)
         XCTAssertFalse(player.frame.isEmpty, "The original AVPlayer surface remains mounted beneath the crop overlay")
         XCTAssertEqual(cropSurfaceFrame.midX, rootFrame.midX, accuracy: 0.5)
