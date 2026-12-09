@@ -26,7 +26,7 @@ jobs:
       - name: 编译原生裁切组件
         run: swift build -c release
       - name: 运行测试
-        run: swift test
+        run: NSUnbufferedIO=YES swift test
       - name: 验证裁切组件与不变量
         run: |
           python3 -B -m unittest discover -s Tests -p 'test_*.py'

@@ -12,6 +12,7 @@ func testCommandData(_ executable: URL, _ arguments: [String], stdoutOnly: Bool 
     let process = Process()
     process.executableURL = executable
     process.arguments = arguments
+    process.standardInput = FileHandle.nullDevice
     let output = Pipe()
     process.standardOutput = output
     if stdoutOnly {

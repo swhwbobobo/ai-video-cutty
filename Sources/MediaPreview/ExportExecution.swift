@@ -575,7 +575,7 @@ final class FFmpegTrimProcess: @unchecked Sendable {
         self.onCompletion = onCompletion
         process.executableURL = executableURL
         process.arguments = arguments
-        if let standardInput { process.standardInput = standardInput }
+        process.standardInput = standardInput ?? FileHandle.nullDevice
         process.standardOutput = progressPipe
         process.standardError = errorPipe
     }

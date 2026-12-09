@@ -289,6 +289,7 @@ enum FFprobe {
         process.executableURL = executable
         process.arguments = ["-v", "error", "-print_format", "json", "-show_entries",
             "format=size,duration,bit_rate:stream=codec_type,codec_name,codec_tag_string,profile,pix_fmt,bits_per_raw_sample,color_primaries,color_transfer,color_range,width,height,r_frame_rate,avg_frame_rate,bit_rate,sample_rate,channels:stream_disposition=attached_pic", url.path]
+        process.standardInput = FileHandle.nullDevice
         process.standardOutput = handle; process.standardError = handle
         do { try process.run() } catch { throw MetadataError.unavailable }
         let deadline = DispatchTime.now() + timeout
