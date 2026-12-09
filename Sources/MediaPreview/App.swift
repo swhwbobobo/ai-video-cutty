@@ -1036,7 +1036,7 @@ struct VideoExportResolutionPlan: Equatable {
     let preset: VideoExportResolutionPreset
     let inputDimensions: VideoExportDimensions
     let outputDimensions: VideoExportDimensions
-    fileprivate var scaledDimensions: VideoExportDimensions? = nil
+    var scaledDimensions: VideoExportDimensions? = nil
     var scalesContent: Bool { scaledDimensions != nil }
     var contentDimensions: VideoExportDimensions { scaledDimensions ?? inputDimensions }
 
